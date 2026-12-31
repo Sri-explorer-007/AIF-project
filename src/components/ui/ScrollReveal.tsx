@@ -10,8 +10,9 @@ interface ScrollRevealProps {
 }
 
 /**
- * Lightweight IntersectionObserver reveal wrapper.
- * Triggers once per element, unobserves immediately, and respects prefers-reduced-motion.
+ * Fast, lightweight IntersectionObserver reveal wrapper.
+ * Triggers once immediately upon entering the viewport (with a short safety fallback so
+ * no section can ever stay stuck invisible), unobserves cleanly, and respects prefers-reduced-motion.
  */
 export function ScrollReveal({
   children,
@@ -30,32 +31,45 @@ export function ScrollReveal({
     const node = ref.current;
     if (!node) return;
 
+    let cancelled = false;
+    const reveal = () => {
+      if (!cancelled) setVisible(true);
+    };
+
     const observer = new IntersectionObserver(
       (entries) => {
         if (entries.some((entry) => entry.isIntersecting)) {
-          setVisible(true);
+          reveal();
           observer.disconnect();
         }
       },
-      { threshold: 0.12, rootMargin: '0px 0px -32px 0px' },
+      { threshold: 0.04, rootMargin: '0px 0px -8px 0px' },
     );
 
     observer.observe(node);
-    return () => observer.disconnect();
-  }, [visible]);
+
+    // Safety fallback so rapid scrolling or small screens never leave blank white gaps
+    const fallbackTimer = window.setTimeout(reveal, Math.min(1200, 900 + delayMs));
+
+    return () => {
+      cancelled = true;
+      observer.disconnect();
+      window.clearTimeout(fallbackTimer);
+    };
+  }, [visible, delayMs]);
 
   const hiddenClass =
     variant === 'scale'
-      ? 'opacity-0 scale-[0.96] translate-y-2'
+      ? 'opacity-0 scale-[0.97] translate-y-2'
       : variant === 'fade-in'
         ? 'opacity-0'
-        : 'opacity-0 translate-y-5';
+        : 'opacity-0 translate-y-3';
 
   return (
     <div
       ref={ref}
-      style={delayMs > 0 ? { transitionDelay: `${delayMs}ms` } : undefined}
-      className={`transition-[opacity,transform] duration-600 ease-out will-change-[opacity,transform] ${
+      style={delayMs > 0 ? { transitionDelay: `${Math.min(delayMs, 250)}ms` } : undefined}
+      className={`transition-[opacity,transform] duration-300 ease-out will-change-[opacity,transform] ${
         visible ? 'opacity-100 scale-100 translate-y-0' : hiddenClass
       } ${className}`}
     >
@@ -73,7 +87,7 @@ interface AnimatedCounterProps {
 /**
  * Smoothly counts from 0 up to `value` once when entering the viewport.
  */
-export function AnimatedCounter({ value, suffix = '', durationMs = 900 }: AnimatedCounterProps) {
+export function AnimatedCounter({ value, suffix = '', durationMs = 700 }: AnimatedCounterProps) {
   const ref = useRef<HTMLSpanElement | null>(null);
   const [displayValue, setDisplayValue] = useState<number>(() => {
     if (typeof window === 'undefined') return value;
@@ -118,10 +132,14 @@ export function AnimatedCounter({ value, suffix = '', durationMs = 900 }: Animat
           observer.disconnect();
         }
       },
-      { threshold: 0.25 },
+      { threshold: 0.1 },
     );
     observer.observe(node);
-    return () => observer.disconnect();
+    const fallbackTimer = window.setTimeout(startAnimation, 900);
+    return () => {
+      observer.disconnect();
+      window.clearTimeout(fallbackTimer);
+    };
   }, [value, durationMs]);
 
   return (

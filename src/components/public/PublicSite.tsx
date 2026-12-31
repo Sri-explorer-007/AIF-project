@@ -18,6 +18,7 @@ import {
   Linkedin,
   Mail,
   MapPin,
+  Megaphone,
   Menu,
   Phone,
   RefreshCw,
@@ -28,13 +29,11 @@ import {
   X,
 } from 'lucide-react';
 import type { PublicBootstrapData, UserProfile } from '../../lib/types.ts';
-import { STAGE_LABELS } from '../../lib/types.ts';
 import { formatDate } from '../../lib/utils.ts';
 import { normalizeSafeUrl } from '../../lib/url.ts';
 import { AifLetterheadHeader } from '../ui/AifLetterhead.tsx';
 import { FloatingInnovationBg } from '../ui/FloatingInnovationBg.tsx';
 import { AnimatedCounter, ScrollReveal } from '../ui/ScrollReveal.tsx';
-import { CardsSkeletonRow } from '../ui/SkeletonLoaders.tsx';
 import { SmartImage } from '../ui/SmartImage.tsx';
 import { StartupLogoCarousel } from '../ui/StartupLogoCarousel.tsx';
 import { useToast } from '../ui/Toast.tsx';
@@ -67,8 +66,6 @@ interface PublicSiteProps {
 
 const HERO_IMG = '/assets/aistudio/images_19ef75b3.jpg';
 const IDEA_LAB_IMG = '/src/assets/images/facility_idealab_1798017278113.jpg';
-const COWORK_IMG = '/src/assets/images/facility_coworking_1798017281493.jpg';
-const IOT_IMG = '/src/assets/images/facility_iot_lab_1798017277013.jpg';
 const PITCH_IMG = '/src/assets/images/event_pitch_day_1798017279849.jpg';
 
 const FOCUS_AREAS = [
@@ -139,7 +136,6 @@ const PROGRAMS_LIST = [
 
 export function PublicSite({
   data,
-  loading = false,
   loadError = '',
   onRetryLoad,
   currentUser,
@@ -173,15 +169,6 @@ export function PublicSite({
 
   const isGraduatedStartup = (s: PublicBootstrapData['startups'][number]) =>
     s.cohortType === 'graduated' || s.stage === 'graduated';
-
-  const currentStartups = useMemo(
-    () => data.startups.filter((s) => !isGraduatedStartup(s)),
-    [data.startups],
-  );
-  const graduatedStartups = useMemo(
-    () => data.startups.filter((s) => isGraduatedStartup(s)),
-    [data.startups],
-  );
 
   const domains = useMemo(
     () => ['All', ...Array.from(new Set(data.startups.map((s) => s.domain)))],
@@ -252,7 +239,7 @@ export function PublicSite({
   };
 
   return (
-    <div className="min-h-screen flex flex-col bg-canvas text-ink pb-16 lg:pb-0">
+    <div className="min-h-screen flex flex-col bg-canvas text-ink pb-16 lg:pb-0 overflow-x-clip">
       {/* Official AIF Letterhead Website Head (matching attached letterhead PDF) */}
       <AifLetterheadHeader />
 
@@ -397,13 +384,13 @@ export function PublicSite({
                   eager
                   className="w-full h-full object-cover object-center"
                 />
-                <div className="absolute inset-0 bg-gradient-to-r from-[#164473]/92 via-[#1E5086]/68 to-[#1E5086]/20" />
-                <FloatingInnovationBg tone="hero" />
+                <div className="absolute inset-0 bg-gradient-to-r from-[#164473]/88 via-[#1E5086]/58 to-[#1E5086]/12" />
+                <FloatingInnovationBg variant="hero" />
               </div>
 
-              <div className="relative max-w-7xl mx-auto px-5 sm:px-8 pt-12 pb-22 sm:pt-16 sm:pb-26">
+              <div className="relative max-w-7xl mx-auto px-4 sm:px-8 pt-10 pb-20 sm:pt-16 sm:pb-26">
                 <div className="max-w-2xl">
-                  <h1 className="font-display text-3xl sm:text-5xl font-bold tracking-tight leading-[1.08] text-white headline-balance">
+                  <h1 className="font-display text-2xl sm:text-4xl lg:text-5xl font-bold tracking-tight leading-[1.1] text-white headline-balance">
                     {heroCms?.title || 'Innovate · Incubate · Grow'}
                   </h1>
                   <p className="mt-3 text-sm sm:text-base text-white/95 leading-relaxed max-w-xl">
@@ -430,8 +417,8 @@ export function PublicSite({
             </section>
 
             {/* Overlapping White 4-Column Statistics Card with Animated Counters */}
-            <section className="max-w-7xl mx-auto px-5 sm:px-8 -mt-11 relative z-10">
-              <div className="bg-surface/95 backdrop-blur-md border border-hairline rounded-2xl shadow-lg px-5 py-4 sm:px-7 sm:py-5 grid grid-cols-2 lg:grid-cols-4 gap-4 sm:gap-6 lg:divide-x divide-hairline">
+            <section className="max-w-7xl mx-auto px-4 sm:px-8 -mt-11 relative z-10">
+              <div className="bg-surface/95 backdrop-blur-md border border-hairline rounded-2xl shadow-lg px-4 py-4 sm:px-7 sm:py-5 grid grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-6 lg:divide-x divide-hairline">
                 <div className="flex items-center gap-3 lg:pr-4">
                   <div className="w-10 h-10 rounded-xl bg-gradient-to-br from-royal-50 to-royal-100 text-royal-600 flex items-center justify-center shrink-0">
                     <Rocket className="w-5 h-5" />
@@ -482,10 +469,10 @@ export function PublicSite({
               </div>
             </section>
 
-            {/* Centered Our Focus Areas with Layered Surface & Floating Depth */}
-            <section className="relative overflow-hidden bg-gradient-to-b from-canvas via-surface to-royal-50/40 py-12 lg:py-16">
-              <FloatingInnovationBg tone="light" density="subtle" />
-              <div className="relative max-w-7xl mx-auto px-5 sm:px-8">
+            {/* Centered Our Focus Areas with Layered Surface & Subtle About Depth */}
+            <section className="relative overflow-x-clip bg-gradient-to-b from-canvas via-surface to-royal-50/40 py-11 lg:py-16">
+              <FloatingInnovationBg variant="about" />
+              <div className="relative max-w-7xl mx-auto px-4 sm:px-8">
                 <ScrollReveal>
                   <div className="flex items-center justify-center gap-4 mb-9">
                     <div className="hidden sm:block h-0.5 w-20 bg-gradient-to-r from-transparent to-gold-400" />
@@ -500,7 +487,7 @@ export function PublicSite({
                   {FOCUS_AREAS.map((area, idx) => {
                     const Icon = area.icon;
                     return (
-                      <ScrollReveal key={area.title} variant="scale" delayMs={idx * 70}>
+                      <ScrollReveal key={area.title} variant="scale" delayMs={idx * 45}>
                         <div className="h-full bg-surface border border-hairline rounded-2xl p-6 text-center flex flex-col items-center shadow-xs hover:shadow-lg hover:-translate-y-1 hover:border-royal-500/50 transition-all duration-300 border-t-2 border-t-gold-400">
                           <div className={`w-12 h-12 rounded-2xl flex items-center justify-center mb-3.5 shadow-xs ${area.iconBg}`}>
                             <Icon className="w-6 h-6" />
@@ -519,177 +506,11 @@ export function PublicSite({
               </div>
             </section>
 
-            {/* Dual Horizontal Auto-Sliding Startup Logo Carousels */}
-            <section className="py-12 lg:py-16 bg-gradient-to-b from-royal-50/50 to-surface border-t border-hairline space-y-12 overflow-hidden">
-              <ScrollReveal>
-                <StartupLogoCarousel
-                  eyebrow="Active Cohort"
-                  title="Our Current Startups"
-                  subtitle="Click any verified startup logo to visit its official website or connect via LinkedIn."
-                  startups={currentStartups}
-                  emptyMessage="Published current cohort startups will appear here automatically once verified by Admin."
-                  accent="royal"
-                />
-              </ScrollReveal>
-
-              <div className="max-w-7xl mx-auto px-5 sm:px-8">
-                <div className="h-px bg-gradient-to-r from-transparent via-hairline-strong to-transparent" />
-              </div>
-
-              <ScrollReveal delayMs={80}>
-                <StartupLogoCarousel
-                  eyebrow="Alumni Ventures"
-                  title="Our Graduated Startups"
-                  subtitle="Enterprises that completed incubation and scaled independently from our campus ecosystem."
-                  startups={graduatedStartups}
-                  emptyMessage="Graduated ventures published by Admin will be showcased here."
-                  accent="gold"
-                />
-              </ScrollReveal>
-            </section>
-
-            {/* Facilities & Infrastructure Showcase */}
-            <section className="bg-surface border-y border-hairline py-12 lg:py-14">
-              <div className="max-w-7xl mx-auto px-5 sm:px-8">
-                <div className="flex flex-col md:flex-row md:items-end justify-between gap-4 mb-8">
-                  <div>
-                    <p className="text-xs font-bold uppercase tracking-wide text-royal-600 mb-1">Infrastructure</p>
-                    <h2 className="font-display text-2xl sm:text-3xl font-bold text-navy-900 tracking-tight">
-                      Prototyping labs &amp; workspaces
-                    </h2>
-                  </div>
-                  <button
-                    onClick={() => handleNav('facilities')}
-                    className="inline-flex items-center gap-1.5 text-sm font-semibold text-royal-600 hover:text-navy-900 whitespace-nowrap"
-                  >
-                    View all facilities
-                    <ArrowRight className="w-4 h-4" />
-                  </button>
-                </div>
-
-                {loading && data.facilities.length === 0 ? (
-                  <CardsSkeletonRow count={3} />
-                ) : (
-                  <div className="grid md:grid-cols-3 gap-6">
-                    {data.facilities.slice(0, 3).map((fac, idx) => (
-                      <ScrollReveal key={fac.id} delayMs={idx * 80}>
-                        <div className="h-full bg-gradient-to-b from-canvas to-surface border border-hairline rounded-2xl overflow-hidden flex flex-col shadow-xs hover:shadow-lg hover:-translate-y-1 transition-all duration-300">
-                          <div className="aspect-[4/3] w-full overflow-hidden bg-surface-muted">
-                            <SmartImage
-                              src={fac.imageUrl || (idx === 0 ? IDEA_LAB_IMG : idx === 1 ? COWORK_IMG : IOT_IMG)}
-                              alt={fac.name}
-                              className="w-full h-full object-cover hover:scale-105 transition-transform duration-500"
-                            />
-                          </div>
-                          <div className="p-5 flex-1 flex flex-col">
-                            <p className="text-xs font-medium text-royal-600">
-                              {fac.category} · {fac.location} · Capacity {fac.capacity}
-                            </p>
-                            <h3 className="mt-1.5 font-display text-base font-bold text-navy-900">
-                              {fac.name}
-                            </h3>
-                            <p className="mt-2 text-sm text-ink-secondary leading-relaxed line-clamp-3">
-                              {fac.description}
-                            </p>
-                          </div>
-                        </div>
-                      </ScrollReveal>
-                    ))}
-                  </div>
-                )}
-              </div>
-            </section>
-
-            {/* Startup Ecosystem Highlights */}
-            <section className="max-w-7xl mx-auto px-5 sm:px-8 py-12 lg:py-14">
-              <div className="flex flex-col md:flex-row md:items-end justify-between gap-4 mb-8">
-                <div>
-                  <p className="text-xs font-bold uppercase tracking-wide text-royal-600 mb-1">Portfolio</p>
-                  <h2 className="font-display text-2xl sm:text-3xl font-bold text-navy-900 tracking-tight">
-                    Incubated &amp; graduated ventures
-                  </h2>
-                </div>
-                <div className="flex flex-wrap items-center gap-4">
-                  <button
-                    onClick={onOpenStartupApply}
-                    className="px-4 py-2 text-xs font-semibold text-navy-950 bg-gold-400 hover:bg-gold-500 rounded-lg whitespace-nowrap cursor-pointer"
-                  >
-                    Apply for Incubation
-                  </button>
-                  <button
-                    onClick={() => handleNav('startups')}
-                    className="inline-flex items-center gap-1.5 text-sm font-semibold text-royal-600 hover:text-navy-900 whitespace-nowrap cursor-pointer"
-                  >
-                    Browse Directory
-                    <ArrowRight className="w-4 h-4" />
-                  </button>
-                </div>
-              </div>
-
-              <div className="grid md:grid-cols-2 gap-6">
-                {data.startups.slice(0, 6).map((st) => (
-                  <div
-                    key={st.id}
-                    className="bg-surface border border-hairline rounded-2xl p-6 flex flex-col justify-between hover:shadow-md hover:border-royal-500/40 transition-all"
-                  >
-                    <div>
-                      <div className="flex items-start gap-4">
-                        <div className="w-12 h-12 rounded-xl bg-royal-50 border border-hairline flex items-center justify-center overflow-hidden shrink-0">
-                          {st.logoUrl ? (
-                            <SmartImage
-                              src={st.logoUrl}
-                              alt={`${st.name} logo`}
-                              className="w-full h-full object-cover"
-                            />
-                          ) : (
-                            <span className="font-display text-lg font-bold text-royal-600">
-                              {st.name.slice(0, 2).toUpperCase()}
-                            </span>
-                          )}
-                        </div>
-                        <div className="min-w-0 flex-1">
-                          <div className="flex flex-wrap items-center gap-2 text-xs text-ink-muted">
-                            <span className="font-medium text-royal-600">{st.domain}</span>
-                            <span>·</span>
-                            <span>{STAGE_LABELS[st.stage] || st.stage}</span>
-                            {st.incubationYear && (
-                              <>
-                                <span>·</span>
-                                <span className="font-semibold text-navy-900 tabular-nums">
-                                  Batch {st.incubationYear}
-                                </span>
-                              </>
-                            )}
-                          </div>
-                          <h3 className="mt-1 font-display text-lg font-semibold text-navy-900 truncate">
-                            {st.name}
-                          </h3>
-                          {st.founderNames && (
-                            <p className="text-xs text-ink-secondary mt-0.5 truncate">
-                              Founders: {st.founderNames}
-                            </p>
-                          )}
-                        </div>
-                      </div>
-                      <p className="mt-3 text-sm text-ink-secondary leading-relaxed">
-                        {st.description}
-                      </p>
-                    </div>
-                    <div className="mt-4 pt-3 border-t border-hairline flex flex-wrap items-center justify-between gap-2 text-xs">
-                      <span className="text-ink-muted">Team of {st.teamSize}</span>
-                      {st.achievements && (
-                        <span className="text-emerald-700 font-medium">{st.achievements}</span>
-                      )}
-                    </div>
-                  </div>
-                ))}
-              </div>
-            </section>
-
             {/* Auto-Scrolling Event & Campus Photo Gallery */}
             {data.gallery && data.gallery.length > 0 && (
-              <section className="py-12 lg:py-14 bg-canvas border-t border-hairline overflow-hidden">
-                <div className="max-w-7xl mx-auto px-5 sm:px-8 flex flex-col sm:flex-row sm:items-end justify-between gap-4 mb-7">
+              <section className="relative py-11 lg:py-14 bg-canvas border-t border-hairline overflow-x-clip">
+                <FloatingInnovationBg variant="gallery" />
+                <div className="relative max-w-7xl mx-auto px-4 sm:px-8 flex flex-col sm:flex-row sm:items-end justify-between gap-4 mb-7">
                   <div>
                     <p className="text-xs font-bold uppercase tracking-wide text-royal-600 mb-1">Campus Life</p>
                     <h2 className="font-display text-2xl sm:text-3xl font-bold text-navy-900 tracking-tight">
@@ -740,9 +561,81 @@ export function PublicSite({
               </section>
             )}
 
-            {/* Mentors, Partners & Events */}
-            <section className="bg-surface border-y border-hairline py-12 lg:py-14">
-              <div className="max-w-7xl mx-auto px-5 sm:px-8 grid lg:grid-cols-12 gap-10">
+            {/* Published Incubated Companies Horizontal Showcase */}
+            <section className="relative py-11 lg:py-14 bg-surface border-t border-hairline overflow-x-clip">
+              <FloatingInnovationBg variant="startups" />
+              <div className="relative">
+                <StartupLogoCarousel
+                  eyebrow="Published Showcase"
+                  title="Incubated Companies"
+                  subtitle="Verified startups approved and published by Agni Incubation Foundation."
+                  startups={data.startups}
+                  emptyMessage="Approved startups published by Admin will appear here."
+                  accent="royal"
+                />
+              </div>
+            </section>
+
+            {/* Published Announcements & Important Notes */}
+            {data.announcements && data.announcements.length > 0 && (
+              <section className="relative py-11 lg:py-14 bg-canvas border-t border-hairline overflow-x-clip">
+                <div className="max-w-7xl mx-auto px-4 sm:px-8">
+                  <div className="flex items-end justify-between gap-4 mb-7">
+                    <div>
+                      <p className="text-xs font-bold uppercase tracking-wider text-agni-red-600 mb-1">
+                        Notice Board
+                      </p>
+                      <h2 className="font-display text-2xl sm:text-3xl font-bold text-navy-900 tracking-tight">
+                        Announcements &amp; Important Notes
+                      </h2>
+                    </div>
+                  </div>
+                  <div className="grid md:grid-cols-2 lg:grid-cols-3 gap-5">
+                    {data.announcements.slice(0, 6).map((ann) => {
+                      const safeFileUrl = normalizeSafeUrl(ann.fileUrl);
+                      return (
+                        <article
+                          key={ann.id}
+                          className="bg-surface border border-hairline border-t-2 border-t-royal-600 rounded-2xl p-5 flex flex-col justify-between shadow-xs hover:shadow-md transition-shadow"
+                        >
+                          <div>
+                            <div className="flex items-center justify-between gap-2 text-[11px] text-ink-muted mb-2">
+                              <span className="inline-flex items-center gap-1 font-semibold text-royal-600">
+                                <Megaphone className="w-3.5 h-3.5" />
+                                {ann.category}
+                              </span>
+                              {ann.createdAt && <span>{formatDate(ann.createdAt)}</span>}
+                            </div>
+                            <h3 className="font-display text-base font-bold text-navy-900 leading-snug">
+                              {ann.title}
+                            </h3>
+                            <p className="mt-2 text-xs text-ink-secondary leading-relaxed whitespace-pre-line line-clamp-4">
+                              {ann.body}
+                            </p>
+                          </div>
+                          {safeFileUrl && (
+                            <a
+                              href={safeFileUrl}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="mt-4 inline-flex items-center gap-1.5 text-xs font-semibold text-royal-600 hover:text-navy-900"
+                            >
+                              {ann.fileName || 'View Document'}
+                              <ExternalLink className="w-3 h-3" />
+                            </a>
+                          )}
+                        </article>
+                      );
+                    })}
+                  </div>
+                </div>
+              </section>
+            )}
+
+            {/* Mentors, Partners & Programs/Events */}
+            <section className="relative overflow-x-clip bg-surface border-y border-hairline py-11 lg:py-14">
+              <FloatingInnovationBg variant="programs" />
+              <div className="relative max-w-7xl mx-auto px-4 sm:px-8 grid lg:grid-cols-12 gap-8 lg:gap-10">
                 <div className="lg:col-span-6">
                   <div className="flex items-end justify-between mb-6">
                     <div>
@@ -828,44 +721,13 @@ export function PublicSite({
                 </div>
               </div>
             </section>
-
-            {/* Closing CTA Strip */}
-            <section className="max-w-7xl mx-auto px-5 sm:px-8 py-10 lg:py-12">
-              <div className="bg-navy-900 text-white rounded-2xl border-t-4 border-gold-400 p-7 sm:p-10 flex flex-col lg:flex-row lg:items-center justify-between gap-6 shadow-md">
-                <div className="max-w-2xl">
-                  <p className="inline-block text-xs font-bold text-agni-red-600 bg-surface px-2.5 py-0.5 rounded mb-2.5">
-                    Get Started
-                  </p>
-                  <h2 className="font-display text-xl sm:text-2xl lg:text-3xl font-bold tracking-tight headline-balance">
-                    Single portal for mentoring, events, lab bookings, and visitor QR passes.
-                  </h2>
-                  <p className="mt-2 text-sm text-white/90 leading-relaxed">
-                    Select your membership category to create an account and access role-specific dashboards.
-                  </p>
-                </div>
-                <div className="flex flex-wrap gap-3 shrink-0">
-                  <button
-                    onClick={() => onOpenRegister()}
-                    className="px-5 py-2.5 text-sm font-bold text-navy-950 bg-gold-400 hover:bg-gold-500 rounded-lg transition-colors whitespace-nowrap cursor-pointer"
-                  >
-                    Create Account
-                  </button>
-                  <button
-                    onClick={currentUser ? onOpenPortal : onSignIn}
-                    className="px-5 py-2.5 text-sm font-semibold text-white border border-white/40 hover:bg-white/10 rounded-lg transition-colors whitespace-nowrap cursor-pointer"
-                  >
-                    {currentUser ? 'Open Portal' : 'Member Login'}
-                  </button>
-                </div>
-              </div>
-            </section>
           </div>
         )}
 
         {activePage === 'about' && (
-          <section className="relative overflow-hidden bg-gradient-to-b from-royal-50/70 via-canvas to-surface py-14 lg:py-16">
-            <FloatingInnovationBg tone="light" />
-            <div className="relative max-w-7xl mx-auto px-5 sm:px-8">
+          <section className="relative overflow-x-clip bg-gradient-to-b from-royal-50/70 via-canvas to-surface py-12 lg:py-16">
+            <FloatingInnovationBg variant="about" />
+            <div className="relative max-w-7xl mx-auto px-4 sm:px-8">
               <ScrollReveal>
                 <p className="inline-block text-xs font-bold uppercase tracking-wider text-agni-red-600 bg-surface border border-agni-red-100 px-3 py-1 rounded-full mb-3">
                   About AIF
@@ -917,7 +779,7 @@ export function PublicSite({
                   { step: '03', name: 'MVP & Validation', desc: 'Mentor pairing, quarterly progress milestones, pilot testing, and funding applications.' },
                   { step: '04', name: 'Commercialization & Exit', desc: 'Customer revenue scaling, investor pitch days, statutory filings, and alumni graduation.' },
                 ].map((stage, idx) => (
-                  <ScrollReveal key={stage.step} delayMs={idx * 70}>
+                  <ScrollReveal key={stage.step} delayMs={idx * 45}>
                     <div className="h-full bg-surface border border-hairline hover:border-royal-500/50 rounded-2xl p-6 shadow-xs hover:shadow-md hover:-translate-y-1 transition-all duration-300">
                       <p className="font-mono text-xs font-bold text-agni-red-600 tabular-nums">{stage.step}</p>
                       <h3 className="mt-2 font-display text-base font-bold text-navy-900">{stage.name}</h3>
@@ -931,11 +793,13 @@ export function PublicSite({
         )}
 
         {activePage === 'facilities' && (
-          <section className="max-w-7xl mx-auto px-5 sm:px-8 py-14">
+          <section className="relative overflow-x-clip py-12 lg:py-14">
+            <FloatingInnovationBg variant="facilities" />
+            <div className="relative max-w-7xl mx-auto px-4 sm:px-8">
             <div className="flex flex-col md:flex-row md:items-end justify-between gap-4 mb-10">
               <div>
                 <p className="text-sm font-medium text-royal-600 mb-2">Facilities & Infrastructure</p>
-                <h1 className="font-display text-3xl sm:text-4xl font-bold text-navy-900 tracking-tight">
+                <h1 className="font-display text-2xl sm:text-4xl font-bold text-navy-900 tracking-tight">
                   Labs, co-working spaces, and fabrication equipment
                 </h1>
               </div>
@@ -947,8 +811,9 @@ export function PublicSite({
               </button>
             </div>
             <div className="grid md:grid-cols-2 lg:grid-cols-3 gap-6">
-              {data.facilities.map((fac) => (
-                <div key={fac.id} className="bg-surface border border-hairline rounded-2xl overflow-hidden flex flex-col">
+              {data.facilities.map((fac, idx) => (
+                <ScrollReveal key={fac.id} delayMs={(idx % 3) * 50}>
+                <div className="h-full bg-surface border border-hairline rounded-2xl overflow-hidden flex flex-col">
                   <div className="aspect-[4/3] w-full bg-surface-muted overflow-hidden">
                     <SmartImage src={fac.imageUrl || IDEA_LAB_IMG} alt={fac.name} className="w-full h-full object-cover" />
                   </div>
@@ -964,15 +829,19 @@ export function PublicSite({
                     </div>
                   </div>
                 </div>
+                </ScrollReveal>
               ))}
+            </div>
             </div>
           </section>
         )}
 
         {activePage === 'programs' && (
-          <section className="max-w-7xl mx-auto px-5 sm:px-8 py-14">
+          <section className="relative overflow-x-clip py-12 lg:py-14">
+            <FloatingInnovationBg variant="programs" />
+            <div className="relative max-w-7xl mx-auto px-4 sm:px-8">
             <p className="text-sm font-medium text-royal-600 mb-2">Programs & Events</p>
-            <h1 className="font-display text-3xl sm:text-4xl font-bold text-navy-900 tracking-tight">
+            <h1 className="font-display text-2xl sm:text-4xl font-bold text-navy-900 tracking-tight">
               Structured pathways from idea validation to venture growth
             </h1>
             <div className="mt-10 grid md:grid-cols-2 lg:grid-cols-3 gap-6">
@@ -1009,15 +878,18 @@ export function PublicSite({
                 </div>
               ))}
             </div>
+            </div>
           </section>
         )}
 
         {activePage === 'startups' && (
-          <section className="max-w-7xl mx-auto px-5 sm:px-8 py-14">
+          <section className="relative overflow-x-clip py-12 lg:py-14">
+            <FloatingInnovationBg variant="startups" />
+            <div className="relative max-w-7xl mx-auto px-4 sm:px-8">
             <div className="flex flex-col md:flex-row md:items-end justify-between gap-4 mb-8">
               <div>
                 <p className="text-sm font-medium text-royal-600 mb-2">Startup Directory</p>
-                <h1 className="font-display text-3xl sm:text-4xl font-bold text-navy-900 tracking-tight">
+                <h1 className="font-display text-2xl sm:text-4xl font-bold text-navy-900 tracking-tight">
                   Approved & Incubated Startups
                 </h1>
               </div>
@@ -1165,13 +1037,16 @@ export function PublicSite({
                 </p>
               )}
             </div>
+            </div>
           </section>
         )}
 
         {activePage === 'gallery' && (
-          <section className="max-w-7xl mx-auto px-5 sm:px-8 py-14">
+          <section className="relative overflow-x-clip py-12 lg:py-14">
+            <FloatingInnovationBg variant="gallery" />
+            <div className="relative max-w-7xl mx-auto px-4 sm:px-8">
             <p className="text-sm font-medium text-royal-600 mb-2">Photo Gallery</p>
-            <h1 className="font-display text-3xl sm:text-4xl font-bold text-navy-900 tracking-tight mb-3">
+            <h1 className="font-display text-2xl sm:text-4xl font-bold text-navy-900 tracking-tight mb-3">
               Events, Prototyping Labs & Demo Days
             </h1>
             <p className="text-sm text-ink-secondary max-w-2xl mb-10">
@@ -1203,6 +1078,7 @@ export function PublicSite({
                   Gallery photos will appear here once published by AIF Administration.
                 </p>
               )}
+            </div>
             </div>
           </section>
         )}

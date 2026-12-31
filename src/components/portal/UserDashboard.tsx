@@ -25,8 +25,8 @@ import {
 } from 'lucide-react';
 import { authFetch } from '../../lib/firebase.ts';
 import { normalizeSafeUrl, validateUrlMap } from '../../lib/url.ts';
-import type { Agreement, AnnouncementResource, EventItem, Facility, UserProfile } from '../../lib/types.ts';
-import { APP_STATUS_LABELS, ROLE_LABELS, STAGE_LABELS, TRACKING_STEPS } from '../../lib/types.ts';
+import type { Agreement, AnnouncementResource, EventItem, Facility, MeetingItem, UserProfile } from '../../lib/types.ts';
+import { APPLICANT_TYPE_LABELS, APP_STATUS_LABELS, ROLE_LABELS, STAGE_LABELS, TRACKING_STEPS } from '../../lib/types.ts';
 import {
   formatCurrency,
   formatDate,
@@ -144,6 +144,8 @@ export function UserDashboard({
     'overview' | 'id' | 'attendance' | 'startups' | 'reports' | 'mentoring' | 'collaboration' | 'events' | 'facilities' | 'documents' | 'resources' | 'profile'
   >('overview');
   const [summary, setSummary] = useState<any>(null);
+  const [enrichedApps, setEnrichedApps] = useState<any[]>([]);
+  const [myMeetings, setMyMeetings] = useState<MeetingItem[]>([]);
   const [events, setEvents] = useState<EventItem[]>([]);
   const [facilities, setFacilities] = useState<Facility[]>([]);
   const [loading, setLoading] = useState(true);
@@ -203,12 +205,22 @@ export function UserDashboard({
   const loadData = useCallback(async () => {
     setLoading(true);
     try {
-      const [sumRes, evRes, facRes] = await Promise.all([
+      const [sumRes, evRes, facRes, appRes, mtRes] = await Promise.all([
         authFetch('/api/me/summary'),
         authFetch('/api/events'),
         authFetch('/api/facilities'),
+        authFetch('/api/startup-applications'),
+        authFetch('/api/meetings'),
       ]);
       if (sumRes.ok) setSummary(await sumRes.json());
+      if (appRes.ok) {
+        const d = await appRes.json();
+        setEnrichedApps(d.applications || []);
+      }
+      if (mtRes.ok) {
+        const d = await mtRes.json();
+        setMyMeetings(d.meetings || []);
+      }
       if (evRes.ok) {
         const d = await evRes.json();
         setEvents(d.events || []);
@@ -414,11 +426,12 @@ export function UserDashboard({
   const attList = summary?.attendance || [];
   const presentCount = attList.filter((a: any) => a.status === 'present' || a.status === 'late').length;
   const attendancePct = attList.length > 0 ? Math.round((presentCount / attList.length) * 100) : 0;
-  const latestApp = summary?.startupApplications?.[0];
+  const displayApps = enrichedApps.length > 0 ? enrichedApps : (summary?.startupApplications || []);
+  const latestApp = displayApps[0];
   const hasStartup = (summary?.startups?.length ?? 0) > 0;
   const appSubmitted = Boolean(latestApp && latestApp.status !== 'draft');
   const appApproved =
-    Boolean(latestApp && ['approved', 'approved_conditions'].includes(latestApp.status)) || hasStartup;
+    Boolean(latestApp && ['approved', 'approved_conditions', 'onboarded'].includes(latestApp.status)) || hasStartup;
   const mentorAssignments = summary?.mentorAssignments || [];
   const mentorMeetings = summary?.mentorMeetings || [];
   const partners = summary?.partners || [];
@@ -429,29 +442,33 @@ export function UserDashboard({
   const myReports = summary?.startupReports || [];
   const myMilestones = summary?.milestones || [];
 
-  // Map application + agreement status into the 10-step visual progress index (0..9)
+  // Map application + agreement status into the 12-stage visual progress index (0..11)
   const computeTrackingStepIndex = (app: any): number => {
     if (!app) return 0;
     const ag = myAgreements.find((a) => a.applicationId === app.id);
-    if (hasStartup || app.status === 'approved') return 9;
-    if (app.status === 'approved_conditions') return 8;
-    if (ag?.status === 'signed' || app.status === 'agreement_signed') return 8;
-    if (ag || app.status === 'agreement_pending') return 6;
-    switch (app.status) {
-      case 'presentation':
-        return 5;
-      case 'committee_evaluation':
-        return 4;
-      case 'screening':
-        return 3;
-      case 'verification':
-        return 2;
-      case 'submitted':
-      case 'info_required':
-        return 1;
-      default:
-        return 0;
-    }
+    if (hasStartup || app.status === 'onboarded') return 11;
+    if (app.status === 'approved' || app.status === 'approved_conditions') return 10;
+    if (ag?.status === 'signed' || app.status === 'agreement_signed') return 9;
+    if (ag || app.status === 'agreement_pending') return 8;
+    const map: Record<string, number> = {
+      draft: 0,
+      submitted: 1,
+      info_required: 2,
+      verification: 2,
+      evaluator_assigned: 3,
+      evaluation_in_progress: 4,
+      screening: 4,
+      evaluation_completed: 5,
+      committee_evaluation: 5,
+      admin_review: 6,
+      presentation: 7,
+      agreement_pending: 8,
+      agreement_signed: 9,
+      approved: 10,
+      approved_conditions: 10,
+      onboarded: 11,
+    };
+    return map[app.status] ?? 0;
   };
   const currentStepIdx = computeTrackingStepIndex(latestApp);
 
@@ -690,12 +707,12 @@ export function UserDashboard({
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div>
                       <h2 className="font-display text-base font-bold text-navy-900">
-                        10-Step Incubation Tracking Timeline
+                        12-Stage Incubation Application Tracking
                       </h2>
                       <p className="text-xs text-ink-muted">
                         {latestApp
-                          ? `Application ${latestApp.applicationCode} · Current Status: ${APP_STATUS_LABELS[latestApp.status] || humanize(latestApp.status)}`
-                          : 'Start your startup application to track every stage from submission to onboarding.'}
+                          ? `Application ${latestApp.applicationCode} · Current Stage: ${APP_STATUS_LABELS[latestApp.status] || humanize(latestApp.status)}`
+                          : 'Start your startup application to track every stage from registration to onboarding.'}
                       </p>
                     </div>
                     <button
@@ -712,10 +729,10 @@ export function UserDashboard({
                     </div>
                   )}
 
-                  <div className="grid grid-cols-2 sm:grid-cols-5 lg:grid-cols-10 gap-2 pt-2">
+                  <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-6 gap-2.5 pt-2">
                     {TRACKING_STEPS.map((st, idx) => {
-                      const done = idx < currentStepIdx || (idx === 9 && hasStartup);
-                      const active = idx === currentStepIdx && !(idx === 9 && hasStartup);
+                      const done = idx < currentStepIdx || (idx === TRACKING_STEPS.length - 1 && hasStartup);
+                      const active = idx === currentStepIdx && !(idx === TRACKING_STEPS.length - 1 && hasStartup);
                       return (
                         <div key={st.id} className="flex flex-col items-center text-center">
                           <div
@@ -1015,10 +1032,15 @@ export function UserDashboard({
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-hairline">
-                    {(summary?.startupApplications || []).map((app: any) => (
+                    {displayApps.map((app: any) => (
                       <tr key={app.id}>
                         <td className="px-4 py-3 font-mono text-xs tabular-nums">
                           {app.applicationCode}
+                          {app.applicantType && (
+                            <span className="block font-sans text-[10px] text-ink-muted">
+                              {APPLICANT_TYPE_LABELS[app.applicantType] || humanize(app.applicantType)}
+                            </span>
+                          )}
                           {app.panNumberMasked && (
                             <span className="block text-[10px] text-ink-muted">PAN: {app.panNumberMasked}</span>
                           )}
@@ -1028,6 +1050,34 @@ export function UserDashboard({
                           <div className="text-[11px] text-ink-muted mt-0.5">
                             Docs: {humanize(app.docVerifiedStatus || 'pending')} · PAN: {humanize(app.panVerifiedStatus || 'pending')}
                           </div>
+                          {Array.isArray(app.assignedEvaluators) && app.assignedEvaluators.length > 0 && (
+                            <div className="text-[11px] text-royal-600 mt-0.5">
+                              Evaluators: {app.assignedEvaluators.map((e: any) => e.fullName || e.name).join(', ')}
+                            </div>
+                          )}
+                          {(app.assignedMentor?.name || app.selectedMentor?.name) && (
+                            <div className="text-[11px] text-emerald-700 mt-0.5">
+                              Mentor: {app.assignedMentor?.name || `${app.selectedMentor?.name} (Selected)`}
+                            </div>
+                          )}
+                          {app.scoresReleased && app.evaluationSummary?.count > 0 ? (
+                            <div className="mt-1.5 rounded-lg bg-emerald-50 border border-emerald-200 px-2.5 py-1.5 text-[11px] text-emerald-900 space-y-0.5">
+                              <p className="font-bold">
+                                Released Evaluation Score: {app.evaluationSummary.averageScore}/{app.evaluationSummary.maxScore}
+                              </p>
+                              {Array.isArray(app.evaluations) &&
+                                app.evaluations.map((ev: any) => (
+                                  <p key={ev.id} className="text-emerald-800">
+                                    • {ev.totalScore ?? (ev.innovationScore + ev.marketScore + ev.teamScore + ev.feasibilityScore)}/{ev.maxScore || 100}
+                                    {ev.comments ? ` — ${ev.comments}` : ''}
+                                  </p>
+                                ))}
+                            </div>
+                          ) : (
+                            <div className="text-[11px] text-ink-muted mt-0.5">
+                              Evaluation scores pending Admin release
+                            </div>
+                          )}
                           {app.meetingScheduledAt && (
                             <div className="text-[11px] text-royal-600 font-medium mt-0.5">
                               Meeting: {app.meetingScheduledAt}
@@ -1045,7 +1095,7 @@ export function UserDashboard({
                         <td className="px-4 py-3 text-xs text-ink-muted">{formatDate(app.updatedAt)}</td>
                       </tr>
                     ))}
-                    {(!summary?.startupApplications || summary.startupApplications.length === 0) && (
+                    {displayApps.length === 0 && (
                       <tr>
                         <td colSpan={4} className="px-4 py-10 text-center text-ink-muted">
                           No startup applications yet. Click &ldquo;Apply for Incubation&rdquo; to begin.
@@ -1055,6 +1105,48 @@ export function UserDashboard({
                   </tbody>
                 </table>
               </div>
+
+              {/* Scheduled Application & Review Meetings */}
+              {myMeetings.length > 0 && (
+                <div className="bg-surface border border-hairline rounded-2xl overflow-hidden">
+                  <div className="px-5 py-4 border-b border-hairline">
+                    <h3 className="text-sm font-semibold text-navy-900 inline-flex items-center gap-2">
+                      <Calendar className="w-4 h-4 text-royal-600" /> Scheduled Meetings &amp; Interviews
+                    </h3>
+                  </div>
+                  <div className="divide-y divide-hairline">
+                    {myMeetings.map((mt) => {
+                      const safeMeetUrl = mt.onlineLink ? normalizeSafeUrl(mt.onlineLink) : null;
+                      return (
+                        <div key={mt.id} className="px-5 py-3.5 flex flex-wrap items-center justify-between gap-3">
+                          <div>
+                            <p className="text-sm font-semibold text-navy-900">{mt.title}</p>
+                            <p className="text-xs text-ink-muted">
+                              {formatDateTime(mt.scheduledAt)} · {mt.venue || 'Online'}
+                              {mt.agenda ? ` · ${mt.agenda}` : ''}
+                            </p>
+                          </div>
+                          <div className="flex items-center gap-3 text-xs">
+                            {safeMeetUrl && (
+                              <a
+                                href={safeMeetUrl}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="font-semibold text-royal-600 hover:underline"
+                              >
+                                Join Meeting
+                              </a>
+                            )}
+                            <span className={`font-semibold ${statusColorClass(mt.status)}`}>
+                              {humanize(mt.status)}
+                            </span>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
 
               {/* Incubation Agreements */}
               <div className="bg-surface border border-hairline rounded-2xl overflow-hidden">

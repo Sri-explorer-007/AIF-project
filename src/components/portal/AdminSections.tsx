@@ -46,6 +46,7 @@ import {
   APP_STATUS_LABELS,
   ROLE_LABELS,
   STAGE_LABELS,
+  TRACKING_STEPS,
   type UserProfile,
 } from '../../lib/types.ts';
 import {
@@ -67,6 +68,11 @@ import {
   AdminGallerySection,
   AdminProgressReportsSection,
 } from './AdminExtraModules.tsx';
+import {
+  AdminAccountsCreatorCard,
+  AdminMeetingsSection,
+  AdminVisitorQrPanel,
+} from './AdminWorkflowModules.tsx';
 
 export type AdminSectionKey =
   | 'dashboard'
@@ -75,6 +81,7 @@ export type AdminSectionKey =
   | 'applications'
   | 'startups'
   | 'committee'
+  | 'meetings'
   | 'incubation'
   | 'agreements'
   | 'progress_reports'
@@ -281,11 +288,14 @@ export function AdminSections({
     cohortType: 'current' | 'graduated';
     sortOrder: string;
   } | null>(null);
+  const [evaluators, setEvaluators] = useState<UserProfile[]>([]);
   const [verifyTarget, setVerifyTarget] = useState<any>(null);
   const [verifyForm, setVerifyForm] = useState({
     panVerifiedStatus: 'pending' as 'pending' | 'verified' | 'correction_required',
     docVerifiedStatus: 'pending' as 'pending' | 'verified' | 'correction_required',
     assignedEvaluatorId: '' as string,
+    evaluatorIds: [] as number[],
+    assignedMentorId: '' as string,
     meetingScheduledAt: '',
     meetingNotes: '',
     correctionRequest: '',
@@ -326,6 +336,15 @@ export function AdminSections({
     terms: '',
     contactDetails: 'aif@act.edu.in',
     imageUrl: '',
+  });
+  const [editingEventId, setEditingEventId] = useState<number | null>(null);
+  const [newFacility, setNewFacility] = useState({
+    name: '',
+    category: 'Prototyping Lab',
+    location: 'AIF Block, ACT Campus',
+    capacity: 20,
+    description: '',
+    hourlyRate: 0,
   });
   const [newAsset, setNewAsset] = useState({
     name: '',
@@ -375,14 +394,18 @@ export function AdminSections({
         const res = await authFetch('/api/admin/registrations');
         if (res.ok) setRegistrations((await res.json()).registrations || []);
       } else if (section === 'applications' || section === 'committee') {
-        const [aRes, eRes, uRes] = await Promise.all([
+        const [aRes, eRes, uRes, evRes, mRes] = await Promise.all([
           authFetch('/api/startup-applications'),
           authFetch('/api/evaluations'),
           authFetch('/api/admin/users'),
+          authFetch('/api/admin/evaluators'),
+          authFetch('/api/mentors'),
         ]);
         if (aRes.ok) setApplications((await aRes.json()).applications || []);
         if (eRes.ok) setEvaluations((await eRes.json()).evaluations || []);
         if (uRes.ok) setUsers((await uRes.json()).users || []);
+        if (evRes.ok) setEvaluators((await evRes.json()).evaluators || []);
+        if (mRes.ok) setMentors((await mRes.json()).mentors || []);
       } else if (section === 'startups' || section === 'incubation') {
         const [sRes, mRes] = await Promise.all([
           authFetch('/api/startups'),
@@ -581,29 +604,70 @@ export function AdminSections({
   };
 
   const openVerifyApp = (app: any) => {
+    const existingEvalIds = Array.isArray(app.assignedEvaluators)
+      ? app.assignedEvaluators.map((e: any) => Number(e.evaluatorUserId ?? e.id)).filter(Boolean)
+      : app.assignedEvaluatorId
+        ? [Number(app.assignedEvaluatorId)]
+        : [];
     setVerifyTarget(app);
     setVerifyForm({
       panVerifiedStatus: app.panVerifiedStatus || 'pending',
       docVerifiedStatus: app.docVerifiedStatus || 'pending',
       assignedEvaluatorId: app.assignedEvaluatorId ? String(app.assignedEvaluatorId) : '',
+      evaluatorIds: existingEvalIds,
+      assignedMentorId: app.assignedMentorId
+        ? String(app.assignedMentorId)
+        : app.selectedMentorId
+          ? String(app.selectedMentorId)
+          : '',
       meetingScheduledAt: app.meetingScheduledAt || '',
       meetingNotes: app.meetingNotes || '',
       correctionRequest: app.correctionRequest || '',
     });
   };
 
+  const toggleScoresReleased = async (appId: number, released: boolean) => {
+    const res = await authFetch(`/api/startup-applications/${appId}/release-scores`, {
+      method: 'PATCH',
+      body: JSON.stringify({ scoresReleased: released }),
+    });
+    const json = await res.json();
+    if (res.ok) {
+      notify(released ? 'Evaluation scores released to applicant.' : 'Evaluation scores hidden from applicant.', 'success');
+      loadSection();
+    } else {
+      notify(json.error || 'Could not update score visibility.', 'error');
+    }
+  };
+
+  const unlockEvaluation = async (evalId: number) => {
+    const res = await authFetch(`/api/evaluations/${evalId}/unlock`, {
+      method: 'PATCH',
+    });
+    const json = await res.json();
+    if (res.ok) {
+      notify('Evaluation unlocked for evaluator revision (audit logged).', 'success');
+      loadSection();
+    } else {
+      notify(json.error || 'Could not unlock evaluation.', 'error');
+    }
+  };
+
   const saveVerifyApp = async (e: FormEvent) => {
     e.preventDefault();
     if (!verifyTarget) return;
+    const primaryEval = verifyForm.evaluatorIds.length > 0
+      ? verifyForm.evaluatorIds[0]
+      : verifyForm.assignedEvaluatorId
+        ? Number(verifyForm.assignedEvaluatorId)
+        : null;
     const payload: Record<string, unknown> = {
       panVerifiedStatus: verifyForm.panVerifiedStatus,
       docVerifiedStatus: verifyForm.docVerifiedStatus,
       meetingScheduledAt: verifyForm.meetingScheduledAt,
       meetingNotes: verifyForm.meetingNotes,
       correctionRequest: verifyForm.correctionRequest,
-      assignedEvaluatorId: verifyForm.assignedEvaluatorId
-        ? Number(verifyForm.assignedEvaluatorId)
-        : null,
+      assignedEvaluatorId: primaryEval,
     };
     if (verifyForm.correctionRequest.trim()) {
       payload.status = 'info_required';
@@ -613,13 +677,34 @@ export function AdminSections({
       body: JSON.stringify(payload),
     });
     const json = await res.json();
-    if (res.ok) {
-      notify('Application verification and assignment updated.', 'success');
-      setVerifyTarget(null);
-      loadSection();
-    } else {
+    if (!res.ok) {
       notify(json.error || 'Could not update verification.', 'error');
+      return;
     }
+
+    // Sync multiple evaluators
+    const evalRes = await authFetch(`/api/startup-applications/${verifyTarget.id}/evaluators`, {
+      method: 'POST',
+      body: JSON.stringify({ evaluatorUserIds: verifyForm.evaluatorIds }),
+    });
+    if (!evalRes.ok) {
+      notify('Verification saved, but evaluator assignment failed.', 'error');
+    }
+
+    // Confirm or change mentor assignment
+    const mentorRes = await authFetch(`/api/startup-applications/${verifyTarget.id}/mentor`, {
+      method: 'PATCH',
+      body: JSON.stringify({
+        assignedMentorId: verifyForm.assignedMentorId ? Number(verifyForm.assignedMentorId) : null,
+      }),
+    });
+    if (!mentorRes.ok) {
+      notify('Verification saved, but mentor assignment update failed.', 'error');
+    }
+
+    notify('Application verification, evaluators & mentor updated.', 'success');
+    setVerifyTarget(null);
+    loadSection();
   };
 
   const generateAgreementForApp = async (applicationId: number) => {
@@ -962,8 +1047,9 @@ export function AdminSections({
 
   const createEvent = async (e: FormEvent) => {
     e.preventDefault();
-    const res = await authFetch('/api/events', {
-      method: 'POST',
+    const isEdit = editingEventId !== null;
+    const res = await authFetch(isEdit ? `/api/events/${editingEventId}` : '/api/events', {
+      method: isEdit ? 'PATCH' : 'POST',
       body: JSON.stringify({
         ...newEvent,
         capacity: Number(newEvent.capacity) || 50,
@@ -972,7 +1058,8 @@ export function AdminSections({
       }),
     });
     if (res.ok) {
-      notify('Event published.', 'success');
+      notify(isEdit ? 'Event updated.' : 'Event published.', 'success');
+      setEditingEventId(null);
       setNewEvent({
         title: '',
         category: 'Workshop',
@@ -991,6 +1078,91 @@ export function AdminSections({
         contactDetails: 'aif@act.edu.in',
         imageUrl: '',
       });
+      loadSection();
+    } else {
+      notify(isEdit ? 'Could not update event.' : 'Could not create event.', 'error');
+    }
+  };
+
+  const startEditEvent = (ev: any) => {
+    setEditingEventId(ev.id);
+    setNewEvent({
+      title: ev.title || '',
+      category: ev.category || 'Workshop',
+      description: ev.description || '',
+      eventDate: ev.eventDate || '2027-03-10',
+      eventTime: ev.eventTime || '10:00 AM',
+      venue: ev.venue || 'AIF Seminar Hall',
+      onlineLink: ev.onlineLink || '',
+      capacity: Number(ev.capacity) || 50,
+      registrationOpenDate: ev.registrationOpenDate || '',
+      registrationCloseDate: ev.registrationCloseDate || '',
+      eligibility: ev.eligibility || '',
+      teamSizeMin: Number(ev.teamSizeMin) || 1,
+      teamSizeMax: Number(ev.teamSizeMax) || 4,
+      terms: ev.terms || '',
+      contactDetails: ev.contactDetails || 'aif@act.edu.in',
+      imageUrl: ev.imageUrl || '',
+    });
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  };
+
+  const toggleEventPublic = async (ev: any) => {
+    const res = await authFetch(`/api/events/${ev.id}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ isPublic: ev.isPublic === false }),
+    });
+    if (res.ok) {
+      notify(ev.isPublic === false ? 'Event published to public site.' : 'Event unpublished.', 'success');
+      loadSection();
+    }
+  };
+
+  const deleteEvent = async (ev: any) => {
+    const res = await authFetch(`/api/events/${ev.id}`, { method: 'DELETE' });
+    if (res.ok) {
+      notify(`Deleted event "${ev.title}".`, 'info');
+      if (editingEventId === ev.id) setEditingEventId(null);
+      loadSection();
+    } else {
+      notify('Could not delete event.', 'error');
+    }
+  };
+
+  const createFacility = async (e: FormEvent) => {
+    e.preventDefault();
+    const res = await authFetch('/api/facilities', {
+      method: 'POST',
+      body: JSON.stringify({
+        ...newFacility,
+        capacity: Number(newFacility.capacity) || 20,
+        hourlyRate: Number(newFacility.hourlyRate) || 0,
+        isPublic: true,
+      }),
+    });
+    if (res.ok) {
+      notify('Facility added.', 'success');
+      setNewFacility({
+        name: '',
+        category: 'Prototyping Lab',
+        location: 'AIF Block, ACT Campus',
+        capacity: 20,
+        description: '',
+        hourlyRate: 0,
+      });
+      loadSection();
+    } else {
+      notify('Could not add facility.', 'error');
+    }
+  };
+
+  const toggleFacilityAvailability = async (f: any) => {
+    const res = await authFetch(`/api/facilities/${f.id}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ isAvailable: f.isAvailable === false }),
+    });
+    if (res.ok) {
+      notify(`${f.name} marked ${f.isAvailable === false ? 'Available' : 'Unavailable'}.`, 'success');
       loadSection();
     }
   };
@@ -1498,7 +1670,9 @@ export function AdminSections({
 
       {/* USER MANAGEMENT */}
       {section === 'users' && (
-        <div className="space-y-4">
+        <div className="space-y-5">
+          <AdminAccountsCreatorCard onCreated={loadSection} />
+
           <div className="flex gap-2 max-w-md">
             <input
               type="search"
@@ -1540,6 +1714,41 @@ export function AdminSections({
                       {humanize(u.status)}
                     </td>
                     <td className="px-4 py-3 text-right space-x-3 whitespace-nowrap">
+                      <button
+                        onClick={async () => {
+                          const temp = window.prompt(
+                            `Reset credentials for ${u.email}.\nEnter a new temporary password (min 8 chars), OR leave blank to generate an activation/reset link:`,
+                            '',
+                          );
+                          if (temp === null) return;
+                          if (temp.trim() && temp.trim().length < 8) {
+                            notify('Temporary password must be at least 8 characters.', 'error');
+                            return;
+                          }
+                          const res = await authFetch(`/api/admin/users/${u.id}/reset-credentials`, {
+                            method: 'POST',
+                            body: JSON.stringify({ password: temp.trim() }),
+                          });
+                          const json = await res.json();
+                          if (!res.ok) {
+                            notify(json.error || 'Could not reset credentials.', 'error');
+                            return;
+                          }
+                          if (json.resetLink) {
+                            try {
+                              await navigator.clipboard.writeText(json.resetLink);
+                              notify('Password reset link generated and copied to clipboard.', 'success');
+                            } catch {
+                              notify(`Reset link ready: ${json.resetLink}`, 'success');
+                            }
+                          } else {
+                            notify('Temporary password updated. User must change it on next login.', 'success');
+                          }
+                        }}
+                        className="text-xs font-semibold text-amber-700 hover:underline cursor-pointer"
+                      >
+                        Reset Login
+                      </button>
                       <button
                         onClick={() => {
                           setEditingRolesUser(u);
@@ -1859,6 +2068,21 @@ export function AdminSections({
                       <p className="text-xs text-ink-muted">
                         {app.applicantName} · {app.step1Details?.domain}
                       </p>
+                      {Array.isArray(app.assignedEvaluators) && app.assignedEvaluators.length > 0 && (
+                        <p className="text-[11px] text-royal-600 mt-0.5">
+                          Evaluators: {app.assignedEvaluators.map((e: any) => e.fullName || e.name).join(', ')}
+                        </p>
+                      )}
+                      {(app.assignedMentor?.name || app.selectedMentor?.name) && (
+                        <p className="text-[11px] text-emerald-700 mt-0.5">
+                          Mentor: {app.assignedMentor?.name || `${app.selectedMentor?.name} (Preferred)`}
+                        </p>
+                      )}
+                      {app.evaluationSummary?.count > 0 && (
+                        <p className="text-[11px] font-mono text-navy-900 mt-0.5">
+                          Avg Score: {app.evaluationSummary.averageScore}/{app.evaluationSummary.maxScore} ({app.evaluationSummary.count} eval)
+                        </p>
+                      )}
                       {app.meetingScheduledAt && (
                         <p className="text-[11px] text-royal-600 mt-0.5">
                           Meeting: {app.meetingScheduledAt}
@@ -1877,16 +2101,43 @@ export function AdminSections({
                           Doc: {humanize(app.docVerifiedStatus || 'pending')}
                         </span>
                       </div>
+                      <button
+                        type="button"
+                        onClick={() => toggleScoresReleased(app.id, !app.scoresReleased)}
+                        className={`text-[10px] font-bold px-2 py-0.5 rounded border cursor-pointer ${
+                          app.scoresReleased
+                            ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                            : 'bg-surface-muted border-hairline text-ink-secondary'
+                        }`}
+                      >
+                        Scores: {app.scoresReleased ? 'Released' : 'Hidden'}
+                      </button>
                     </td>
                     <td className={`px-4 py-3 text-xs font-semibold whitespace-nowrap ${statusColorClass(app.status)}`}>
-                      {APP_STATUS_LABELS[app.status] || humanize(app.status)}
+                      <select
+                        value={app.status}
+                        onChange={(e) =>
+                          advanceAppStage(app.id, e.target.value, e.target.value === 'onboarded')
+                        }
+                        className="px-2 py-1 text-xs font-semibold border border-hairline rounded-md bg-surface text-navy-900"
+                      >
+                        {TRACKING_STEPS.map((st) => (
+                          <option key={st.id} value={st.id}>
+                            {st.label}
+                          </option>
+                        ))}
+                        <option value="info_required">Correction Required</option>
+                        <option value="approved_conditions">Approved with Conditions</option>
+                        <option value="deferred">Deferred</option>
+                        <option value="rejected">Rejected</option>
+                      </select>
                     </td>
                     <td className="px-4 py-3 text-right space-x-2 whitespace-nowrap">
                       <button
                         onClick={() => openVerifyApp(app)}
                         className="text-xs font-semibold text-navy-900 hover:underline cursor-pointer"
                       >
-                        Verify / Assign
+                        Assign / Verify
                       </button>
                       <button
                         onClick={() => setSelectedApp(app)}
@@ -1899,12 +2150,6 @@ export function AdminSections({
                         className="text-xs font-semibold text-amber-700 hover:underline cursor-pointer"
                       >
                         Send Agreement
-                      </button>
-                      <button
-                        onClick={() => advanceAppStage(app.id, 'committee_evaluation')}
-                        className="text-xs text-ink-secondary hover:text-navy-900 cursor-pointer"
-                      >
-                        Committee
                       </button>
                       <button
                         onClick={() => printApplicationAnnexure1(app)}
@@ -1921,7 +2166,7 @@ export function AdminSections({
                         <Printer className="w-3 h-3" /> IP Sheet
                       </button>
                       <button
-                        onClick={() => advanceAppStage(app.id, 'approved', true)}
+                        onClick={() => advanceAppStage(app.id, 'onboarded', true)}
                         className="text-xs font-semibold text-emerald-700 hover:underline cursor-pointer"
                       >
                         Approve &amp; Onboard
@@ -1992,22 +2237,66 @@ export function AdminSections({
                   </select>
                 </label>
                 <label className="space-y-1">
-                  <span className="font-semibold text-navy-900">Assign Evaluator</span>
+                  <span className="font-semibold text-navy-900">Confirm / Assign Mentor</span>
                   <select
-                    value={verifyForm.assignedEvaluatorId}
+                    value={verifyForm.assignedMentorId}
                     onChange={(e) =>
-                      setVerifyForm({ ...verifyForm, assignedEvaluatorId: e.target.value })
+                      setVerifyForm({ ...verifyForm, assignedMentorId: e.target.value })
                     }
                     className="w-full px-3 py-2 text-sm border border-hairline rounded-lg bg-surface"
                   >
-                    <option value="">Unassigned</option>
-                    {users.map((u) => (
-                      <option key={u.id} value={u.id}>
-                        {u.fullName} ({u.roles.map((r) => ROLE_LABELS[r] || r).join(', ')})
+                    <option value="">No mentor assigned</option>
+                    {mentors.map((m) => (
+                      <option key={m.id} value={m.id}>
+                        {m.name} ({m.organization || 'AIF Mentor'})
+                        {verifyTarget.selectedMentorId === m.id ? ' — Applicant Choice' : ''}
                       </option>
                     ))}
                   </select>
                 </label>
+              </div>
+              <div className="space-y-1.5 text-xs">
+                <span className="font-semibold text-navy-900 block">
+                  Assign Evaluators (select one or more)
+                </span>
+                <div className="grid sm:grid-cols-2 lg:grid-cols-3 gap-2">
+                  {evaluators.map((ev) => {
+                    const checked = verifyForm.evaluatorIds.includes(ev.id);
+                    return (
+                      <label
+                        key={ev.id}
+                        className={`flex items-center gap-2 px-3 py-2 rounded-lg border cursor-pointer transition-colors ${
+                          checked
+                            ? 'bg-royal-50 border-royal-300 text-navy-900'
+                            : 'bg-canvas border-hairline text-ink-secondary'
+                        }`}
+                      >
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          onChange={() => {
+                            setVerifyForm((prev) => ({
+                              ...prev,
+                              evaluatorIds: checked
+                                ? prev.evaluatorIds.filter((id) => id !== ev.id)
+                                : [...prev.evaluatorIds, ev.id],
+                            }));
+                          }}
+                          className="accent-royal-600"
+                        />
+                        <span className="truncate font-medium">
+                          {ev.fullName}
+                          <span className="block text-[10px] text-ink-muted truncate">{ev.email}</span>
+                        </span>
+                      </label>
+                    );
+                  })}
+                  {evaluators.length === 0 && (
+                    <p className="text-ink-muted col-span-full">
+                      No Evaluator accounts created yet. Create one in Users → Create Evaluator or Mentor Account.
+                    </p>
+                  )}
+                </div>
               </div>
               <div className="grid sm:grid-cols-2 gap-3 text-xs">
                 <label className="space-y-1">
@@ -2160,34 +2449,84 @@ export function AdminSections({
 
           {evaluations.length > 0 && (
             <div className="bg-surface border border-hairline rounded-2xl overflow-x-auto shadow-sm">
-              <div className="px-5 py-3 border-b border-hairline text-sm font-bold text-navy-900">
-                Recorded Evaluations
+              <div className="px-5 py-3 border-b border-hairline flex items-center justify-between">
+                <span className="text-sm font-bold text-navy-900">
+                  Individual Evaluator Scores &amp; Review Summary
+                </span>
+                <span className="text-xs text-ink-muted">
+                  Only Admin can unlock submitted evaluations
+                </span>
               </div>
               <table className="w-full text-sm text-left">
+                <thead className="bg-surface-muted text-xs text-ink-secondary">
+                  <tr>
+                    <th className="px-4 py-2.5">Application</th>
+                    <th className="px-4 py-2.5">Evaluator</th>
+                    <th className="px-4 py-2.5">Score</th>
+                    <th className="px-4 py-2.5">Recommendation</th>
+                    <th className="px-4 py-2.5">Status</th>
+                    <th className="px-4 py-2.5 text-right">Admin Control</th>
+                  </tr>
+                </thead>
                 <tbody className="divide-y divide-hairline">
-                  {evaluations.map((ev) => (
-                    <tr key={ev.id}>
-                      <td className="px-4 py-3 font-mono text-xs">{ev.applicationCode}</td>
-                      <td className="px-4 py-3">{ev.evaluatorName}</td>
-                      <td className="px-4 py-3 font-mono text-xs tabular-nums">
-                        {ev.innovationScore + ev.marketScore + ev.teamScore + ev.feasibilityScore}
-                        /100
-                      </td>
-                      <td
-                        className={`px-4 py-3 text-xs font-semibold ${statusColorClass(
-                          ev.recommendation,
-                        )}`}
-                      >
-                        {APP_STATUS_LABELS[ev.recommendation] || ev.recommendation}
-                      </td>
-                    </tr>
-                  ))}
+                  {evaluations.map((ev) => {
+                    const total =
+                      ev.totalScore ??
+                      ev.innovationScore + ev.marketScore + ev.teamScore + ev.feasibilityScore;
+                    const max = ev.maxScore || 100;
+                    return (
+                      <tr key={ev.id}>
+                        <td className="px-4 py-3 font-mono text-xs">{ev.applicationCode}</td>
+                        <td className="px-4 py-3">
+                          <p className="font-medium text-navy-900">{ev.evaluatorName}</p>
+                          {ev.comments && (
+                            <p className="text-[11px] text-ink-muted line-clamp-1">{ev.comments}</p>
+                          )}
+                        </td>
+                        <td className="px-4 py-3 font-mono text-xs font-bold tabular-nums text-navy-900">
+                          {total}/{max}
+                        </td>
+                        <td
+                          className={`px-4 py-3 text-xs font-semibold ${statusColorClass(
+                            ev.recommendation,
+                          )}`}
+                        >
+                          {APP_STATUS_LABELS[ev.recommendation] || ev.recommendation}
+                        </td>
+                        <td className="px-4 py-3 text-xs">
+                          {ev.isLocked ? (
+                            <span className="inline-flex items-center gap-1 text-emerald-700 font-semibold">
+                              <Lock className="w-3 h-3" /> Locked ({humanize(ev.status || 'submitted')})
+                            </span>
+                          ) : (
+                            <span className="text-amber-700 font-medium">
+                              {humanize(ev.status || 'draft')}
+                            </span>
+                          )}
+                        </td>
+                        <td className="px-4 py-3 text-right">
+                          {ev.isLocked && (
+                            <button
+                              type="button"
+                              onClick={() => unlockEvaluation(ev.id)}
+                              className="text-xs font-semibold text-accent-red hover:underline cursor-pointer"
+                            >
+                              Unlock
+                            </button>
+                          )}
+                        </td>
+                      </tr>
+                    );
+                  })}
                 </tbody>
               </table>
             </div>
           )}
         </div>
       )}
+
+      {/* CENTRALIZED MEETINGS */}
+      {section === 'meetings' && <AdminMeetingsSection />}
 
       {/* INCUBATION MANAGEMENT */}
       {section === 'incubation' && (
@@ -2679,10 +3018,25 @@ export function AdminSections({
                 {startups.map((st) => (
                   <tr key={st.id}>
                     <td className="px-4 py-3">
-                      <p className="font-semibold text-navy-900">{st.name}</p>
-                      <p className="text-xs text-ink-muted">
-                        {st.founderNames || 'Founder not specified'}
-                      </p>
+                      <div className="flex items-start gap-3">
+                        <div className="w-10 h-10 rounded-lg bg-royal-50 border border-hairline flex items-center justify-center overflow-hidden shrink-0">
+                          {normalizeSafeUrl(st.logoUrl) ? (
+                            <img
+                              src={normalizeSafeUrl(st.logoUrl)}
+                              alt={st.name}
+                              className="w-full h-full object-contain p-0.5"
+                            />
+                          ) : (
+                            <span className="text-xs font-bold text-royal-600">
+                              {(st.name || 'ST').slice(0, 2).toUpperCase()}
+                            </span>
+                          )}
+                        </div>
+                        <div className="min-w-0">
+                          <p className="font-semibold text-navy-900">{st.name}</p>
+                          <p className="text-xs text-ink-muted">
+                            {st.founderNames || 'Founder not specified'}
+                          </p>
                       <div className="flex items-center gap-2 mt-1">
                         {normalizeSafeUrl(st.website) && (
                           <a
@@ -2704,6 +3058,8 @@ export function AdminSections({
                             <Linkedin className="w-3 h-3" /> LinkedIn
                           </a>
                         )}
+                      </div>
+                        </div>
                       </div>
                     </td>
                     <td className="px-4 py-3 text-xs">
@@ -3019,6 +3375,7 @@ export function AdminSections({
       {/* VISITORS */}
       {section === 'visitors' && (
         <div className="space-y-6">
+          <AdminVisitorQrPanel />
           <form
             onSubmit={addWalkInVisitor}
             className="bg-surface border border-hairline rounded-2xl p-5 grid sm:grid-cols-5 gap-3 shadow-sm"
@@ -3059,70 +3416,113 @@ export function AdminSections({
             </button>
           </form>
 
-          <div className="bg-surface border border-hairline rounded-2xl overflow-x-auto shadow-sm">
-            <table className="w-full text-sm text-left">
-              <thead className="bg-surface-muted text-xs text-ink-secondary">
-                <tr>
-                  <th className="px-4 py-3">Visitor / Pass</th>
-                  <th className="px-4 py-3">Host &amp; Purpose</th>
-                  <th className="px-4 py-3">Schedule</th>
-                  <th className="px-4 py-3">Status</th>
-                  <th className="px-4 py-3 text-right">Actions</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-hairline">
-                {visitors.map((v) => (
-                  <tr key={v.id}>
-                    <td className="px-4 py-3">
-                      <p className="font-semibold text-navy-900">{v.name}</p>
-                      <p className="font-mono text-xs text-royal-600">{v.passToken}</p>
-                    </td>
-                    <td className="px-4 py-3 text-xs">
-                      {v.hostName} · {v.purpose}
-                    </td>
-                    <td className="px-4 py-3 font-mono text-xs tabular-nums">
-                      {v.expectedDate} {v.expectedTime}
-                    </td>
-                    <td className={`px-4 py-3 text-xs font-semibold ${statusColorClass(v.status)}`}>
-                      {humanize(v.status)}
-                    </td>
-                    <td className="px-4 py-3 text-right space-x-2 whitespace-nowrap text-xs">
-                      {v.status === 'pending' && (
-                        <button
-                          onClick={() => updateVisitor(v.id, 'approved')}
-                          className="font-semibold text-emerald-700 cursor-pointer"
-                        >
-                          Approve
-                        </button>
-                      )}
-                      {v.status === 'approved' && (
-                        <button
-                          onClick={() => updateVisitor(v.id, 'checked_in')}
-                          className="font-semibold text-royal-600 cursor-pointer"
-                        >
-                          Check In
-                        </button>
-                      )}
-                      {v.status === 'checked_in' && (
-                        <button
-                          onClick={() => updateVisitor(v.id, 'checked_out')}
-                          className="font-semibold text-navy-900 cursor-pointer"
-                        >
-                          Check Out
-                        </button>
-                      )}
-                    </td>
-                  </tr>
-                ))}
-                {visitors.length === 0 && (
+          <div className="bg-surface border border-hairline rounded-2xl overflow-hidden shadow-sm">
+            <div className="px-4 sm:px-5 py-3.5 border-b border-hairline flex items-center justify-between gap-3">
+              <h3 className="text-sm font-bold text-navy-900">
+                Visitor Monitoring Log ({visitors.length})
+              </h3>
+              <button
+                type="button"
+                onClick={loadSection}
+                className="inline-flex items-center gap-1.5 text-xs font-semibold text-royal-600 hover:text-navy-900 cursor-pointer"
+              >
+                <RefreshCw className="w-3.5 h-3.5" />
+                Refresh
+              </button>
+            </div>
+            <div className="overflow-x-auto">
+              <table className="w-full text-sm text-left min-w-[780px]">
+                <thead className="bg-surface-muted text-xs text-ink-secondary">
                   <tr>
-                    <td colSpan={5} className="px-4 py-10 text-center text-ink-muted">
-                      No visitor requests recorded.
-                    </td>
+                    <th className="px-4 py-3">Visitor &amp; Organization</th>
+                    <th className="px-4 py-3">Mobile</th>
+                    <th className="px-4 py-3">Purpose &amp; Host</th>
+                    <th className="px-4 py-3">Registered</th>
+                    <th className="px-4 py-3">Entry / Exit</th>
+                    <th className="px-4 py-3">Pass &amp; Status</th>
+                    <th className="px-4 py-3 text-right">Actions</th>
                   </tr>
-                )}
-              </tbody>
-            </table>
+                </thead>
+                <tbody className="divide-y divide-hairline">
+                  {visitors.map((v) => {
+                    const isExpired = Boolean(
+                      v.passExpiresAt && new Date(v.passExpiresAt).getTime() < Date.now(),
+                    );
+                    return (
+                      <tr key={v.id} className="hover:bg-surface-muted/40">
+                        <td className="px-4 py-3">
+                          <p className="font-semibold text-navy-900">{v.name}</p>
+                          <p className="text-xs text-ink-secondary">{v.organization || 'Individual'}</p>
+                          <p className="font-mono text-[11px] text-royal-600">{v.passToken}</p>
+                        </td>
+                        <td className="px-4 py-3 font-mono text-xs text-navy-900 whitespace-nowrap">
+                          {v.phone}
+                        </td>
+                        <td className="px-4 py-3 text-xs">
+                          <p className="font-medium text-navy-900">{v.purpose}</p>
+                          <p className="text-ink-muted">Host: {v.hostName}</p>
+                        </td>
+                        <td className="px-4 py-3 text-xs whitespace-nowrap">
+                          <p className="font-mono text-navy-900">{v.expectedDate} {v.expectedTime}</p>
+                          {v.createdAt && (
+                            <p className="text-[11px] text-ink-muted">{formatDate(v.createdAt)}</p>
+                          )}
+                        </td>
+                        <td className="px-4 py-3 text-[11px] space-y-0.5 whitespace-nowrap">
+                          <p className="text-emerald-700 font-medium">
+                            In: {v.checkInAt ? formatDateTime(v.checkInAt) : '—'}
+                          </p>
+                          <p className="text-navy-900 font-medium">
+                            Out: {v.checkOutAt ? formatDateTime(v.checkOutAt) : '—'}
+                          </p>
+                        </td>
+                        <td className="px-4 py-3 text-xs space-y-1 whitespace-nowrap">
+                          <p className={`font-semibold ${statusColorClass(v.status)}`}>
+                            {humanize(v.status)}
+                          </p>
+                          <p className={`text-[10px] font-bold ${isExpired ? 'text-accent-red' : 'text-emerald-700'}`}>
+                            {isExpired ? 'Expired' : 'Valid Window'}
+                          </p>
+                        </td>
+                        <td className="px-4 py-3 text-right space-x-2 whitespace-nowrap text-xs">
+                          {v.status === 'pending' && !isExpired && (
+                            <button
+                              onClick={() => updateVisitor(v.id, 'approved')}
+                              className="font-semibold text-emerald-700 hover:underline cursor-pointer"
+                            >
+                              Approve
+                            </button>
+                          )}
+                          {v.status === 'approved' && !isExpired && (
+                            <button
+                              onClick={() => updateVisitor(v.id, 'checked_in')}
+                              className="font-semibold text-royal-600 hover:underline cursor-pointer"
+                            >
+                              Check In
+                            </button>
+                          )}
+                          {v.status === 'checked_in' && (
+                            <button
+                              onClick={() => updateVisitor(v.id, 'checked_out')}
+                              className="font-semibold text-navy-900 hover:underline cursor-pointer"
+                            >
+                              Check Out
+                            </button>
+                          )}
+                        </td>
+                      </tr>
+                    );
+                  })}
+                  {visitors.length === 0 && (
+                    <tr>
+                      <td colSpan={7} className="px-4 py-10 text-center text-ink-muted">
+                        No visitor requests recorded.
+                      </td>
+                    </tr>
+                  )}
+                </tbody>
+              </table>
+            </div>
           </div>
         </div>
       )}
@@ -3256,12 +3656,43 @@ export function AdminSections({
               onChange={(e) => setNewEvent({ ...newEvent, terms: e.target.value })}
               className="px-3 py-2 text-sm border border-hairline rounded-lg"
             />
-            <button
-              type="submit"
-              className="px-4 py-2 text-sm font-semibold text-white bg-navy-900 rounded-lg cursor-pointer"
-            >
-              Publish Event
-            </button>
+            <div className="flex items-center gap-2">
+              <button
+                type="submit"
+                className="flex-1 px-4 py-2 text-sm font-semibold text-white bg-navy-900 rounded-lg cursor-pointer"
+              >
+                {editingEventId !== null ? 'Save Event' : 'Publish Event'}
+              </button>
+              {editingEventId !== null && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setEditingEventId(null);
+                    setNewEvent({
+                      title: '',
+                      category: 'Workshop',
+                      description: '',
+                      eventDate: '2027-03-10',
+                      eventTime: '10:00 AM',
+                      venue: 'AIF Seminar Hall',
+                      onlineLink: '',
+                      capacity: 80,
+                      registrationOpenDate: '',
+                      registrationCloseDate: '',
+                      eligibility: 'Open to students, founders & innovators',
+                      teamSizeMin: 1,
+                      teamSizeMax: 4,
+                      terms: '',
+                      contactDetails: 'aif@act.edu.in',
+                      imageUrl: '',
+                    });
+                  }}
+                  className="px-3 py-2 text-xs font-semibold text-ink-muted border border-hairline rounded-lg cursor-pointer"
+                >
+                  Cancel
+                </button>
+              )}
+            </div>
           </form>
           <div className="grid md:grid-cols-2 gap-4">
             {events.map((ev) => (
@@ -3301,7 +3732,30 @@ export function AdminSections({
                     Seats: {ev.registeredCount ?? 0} / {ev.capacity}
                     {(ev.waitlistedCount ?? 0) > 0 ? ` (+${ev.waitlistedCount} waitlisted)` : ''}
                   </span>
-                  <div className="flex items-center gap-3">
+                  <div className="flex flex-wrap items-center gap-3">
+                    <button
+                      type="button"
+                      onClick={() => toggleEventPublic(ev)}
+                      className={`font-semibold cursor-pointer ${ev.isPublic === false ? 'text-emerald-700' : 'text-amber-700'}`}
+                    >
+                      {ev.isPublic === false ? 'Publish' : 'Unpublish'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => startEditEvent(ev)}
+                      className="inline-flex items-center gap-1 font-semibold text-royal-600 hover:underline cursor-pointer"
+                    >
+                      <Pencil className="w-3.5 h-3.5" />
+                      Edit
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => deleteEvent(ev)}
+                      className="inline-flex items-center gap-1 font-semibold text-red-700 hover:underline cursor-pointer"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                      Delete
+                    </button>
                     <button
                       type="button"
                       onClick={() => openEventParticipants(ev)}
@@ -3487,17 +3941,82 @@ export function AdminSections({
               </tbody>
             </table>
           </div>
+          <form
+            onSubmit={createFacility}
+            className="bg-surface border border-hairline rounded-2xl p-5 grid sm:grid-cols-3 gap-3 shadow-sm"
+          >
+            <input
+              required
+              placeholder="Facility / Lab Name *"
+              value={newFacility.name}
+              onChange={(e) => setNewFacility({ ...newFacility, name: e.target.value })}
+              className="px-3 py-2 text-sm border border-hairline rounded-lg"
+            />
+            <input
+              required
+              placeholder="Category (e.g. Prototyping Lab)"
+              value={newFacility.category}
+              onChange={(e) => setNewFacility({ ...newFacility, category: e.target.value })}
+              className="px-3 py-2 text-sm border border-hairline rounded-lg"
+            />
+            <input
+              required
+              placeholder="Location"
+              value={newFacility.location}
+              onChange={(e) => setNewFacility({ ...newFacility, location: e.target.value })}
+              className="px-3 py-2 text-sm border border-hairline rounded-lg"
+            />
+            <input
+              type="number"
+              min={1}
+              placeholder="Capacity"
+              value={newFacility.capacity}
+              onChange={(e) => setNewFacility({ ...newFacility, capacity: Number(e.target.value) })}
+              className="px-3 py-2 text-sm border border-hairline rounded-lg"
+            />
+            <input
+              required
+              placeholder="Short description *"
+              value={newFacility.description}
+              onChange={(e) => setNewFacility({ ...newFacility, description: e.target.value })}
+              className="px-3 py-2 text-sm border border-hairline rounded-lg"
+            />
+            <button
+              type="submit"
+              className="inline-flex items-center justify-center gap-1.5 px-4 py-2 text-sm font-semibold text-white bg-navy-900 rounded-lg cursor-pointer"
+            >
+              <Plus className="w-4 h-4" /> Add Facility
+            </button>
+          </form>
+
           <div className="grid sm:grid-cols-2 lg:grid-cols-3 gap-4">
             {facilities.map((f) => (
               <div
                 key={f.id}
-                className="bg-surface border border-hairline rounded-2xl p-4 shadow-sm"
+                className="bg-surface border border-hairline rounded-2xl p-4 shadow-sm flex flex-col justify-between gap-3"
               >
-                <p className="text-xs text-ink-muted">
-                  {f.category} · Capacity {f.capacity}
-                </p>
-                <p className="font-semibold text-navy-900 mt-1">{f.name}</p>
-                <p className="text-xs text-ink-secondary mt-1">{f.location}</p>
+                <div>
+                  <p className="text-xs text-ink-muted">
+                    {f.category} · Capacity {f.capacity}
+                  </p>
+                  <p className="font-semibold text-navy-900 mt-1">{f.name}</p>
+                  <p className="text-xs text-ink-secondary mt-1">{f.location}</p>
+                  {f.description && (
+                    <p className="text-xs text-ink-muted mt-1 line-clamp-2">{f.description}</p>
+                  )}
+                </div>
+                <div className="pt-2 border-t border-hairline flex items-center justify-between text-xs">
+                  <span className={f.isAvailable === false ? 'text-red-700 font-bold' : 'text-emerald-700 font-bold'}>
+                    {f.isAvailable === false ? 'Unavailable' : 'Available'}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => toggleFacilityAvailability(f)}
+                    className="font-semibold text-royal-600 hover:underline cursor-pointer"
+                  >
+                    {f.isAvailable === false ? 'Mark Available' : 'Mark Unavailable'}
+                  </button>
+                </div>
               </div>
             ))}
           </div>

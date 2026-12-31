@@ -5,8 +5,13 @@ import { eq } from 'drizzle-orm';
 import { adminAuth } from '../lib/firebase-admin.ts';
 import { db } from '../db/index.ts';
 import { users, userRoles } from '../db/schema.ts';
+import {
+  SESSION_COOKIE,
+  parseCookieHeader,
+  verifySessionToken,
+} from '../server/localAuth.ts';
 
-export const BOOTSTRAP_ADMIN_EMAIL = (process.env['AIF_SUPER_ADMIN_EMAIL'] || 'gopianbu1979@gmail.com').toLowerCase();
+export const BOOTSTRAP_ADMIN_EMAIL = (process.env['AIF_SUPER_ADMIN_EMAIL'] || 'anbu@mail.com').toLowerCase();
 
 export interface DbUserProfile {
   id: number;
@@ -31,9 +36,11 @@ export interface DbUserProfile {
 export interface AuthRequest extends Request {
   firebaseUser?: DecodedIdToken;
   dbUser?: DbUserProfile;
+  authToken?: string;
 }
 
 export const ADMIN_ROLES = [
+  'admin',
   'super_admin',
   'director',
   'incubation_manager',
@@ -42,7 +49,7 @@ export const ADMIN_ROLES = [
 ];
 
 export const SECURITY_ROLES = [...ADMIN_ROLES, 'security'];
-export const COMMITTEE_ROLES = [...ADMIN_ROLES, 'committee_member'];
+export const COMMITTEE_ROLES = [...ADMIN_ROLES, 'evaluator', 'committee_member'];
 export const MENTOR_ROLES = [...ADMIN_ROLES, 'mentor'];
 
 export function generateQrToken(prefix = 'AIF'): string {
@@ -53,6 +60,49 @@ export function generateRefCode(prefix: string): string {
   const year = new Date().getFullYear();
   const suffix = crypto.randomBytes(3).toString('hex').toUpperCase();
   return `${prefix}-${year}-${suffix}`;
+}
+
+export async function getDbUserById(userId: number): Promise<DbUserProfile | null> {
+  const [userRow] = await db.select().from(users).where(eq(users.id, userId)).limit(1);
+  if (!userRow) return null;
+  const rolesRows = await db.select().from(userRoles).where(eq(userRoles.userId, userRow.id));
+  return {
+    id: userRow.id,
+    uid: userRow.uid,
+    email: userRow.email,
+    fullName: userRow.fullName,
+    phone: userRow.phone,
+    photoUrl: userRow.photoUrl,
+    qrToken: userRow.qrToken,
+    category: userRow.category,
+    department: userRow.department,
+    academicYear: userRow.academicYear,
+    registerNumber: userRow.registerNumber,
+    employeeId: userRow.employeeId,
+    designation: userRow.designation,
+    college: userRow.college,
+    organization: userRow.organization,
+    status: userRow.status,
+    roles: rolesRows.map((r) => r.role),
+  };
+}
+
+function isMutatingMethod(method: string): boolean {
+  return ['POST', 'PUT', 'PATCH', 'DELETE'].includes(method.toUpperCase());
+}
+
+function passesCookieCsrfCheck(req: Request): boolean {
+  if (!isMutatingMethod(req.method)) return true;
+  if (req.headers['x-requested-with']) return true;
+  const origin = req.headers.origin;
+  const host = (req.headers['x-forwarded-host'] as string | undefined) || req.headers.host;
+  if (!origin || !host) return false;
+  try {
+    const parsedOrigin = new URL(origin);
+    return parsedOrigin.host.toLowerCase() === host.toLowerCase().split(',')[0].trim();
+  } catch {
+    return false;
+  }
 }
 
 export async function getOrCreateDbUser(decoded: DecodedIdToken): Promise<DbUserProfile> {
@@ -105,7 +155,7 @@ export async function getOrCreateDbUser(decoded: DecodedIdToken): Promise<DbUser
   let rolesRows = await db.select().from(userRoles).where(eq(userRoles.userId, userRow.id));
 
   if (rolesRows.length === 0) {
-    const initialRole = email === BOOTSTRAP_ADMIN_EMAIL ? 'super_admin' : 'student';
+    const initialRole = email === BOOTSTRAP_ADMIN_EMAIL ? 'admin' : 'incubator';
     await db
       .insert(userRoles)
       .values({
@@ -146,31 +196,67 @@ export async function getOrCreateDbUser(decoded: DecodedIdToken): Promise<DbUser
   };
 }
 
+async function resolveAuthenticatedUser(req: AuthRequest): Promise<{
+  user: DbUserProfile | null;
+  token?: string;
+  csrfFailed?: boolean;
+}> {
+  const authHeader = req.headers.authorization;
+  if (authHeader && authHeader.startsWith('Bearer ')) {
+    const token = authHeader.slice('Bearer '.length).trim();
+    if (token) {
+      const localPayload = verifySessionToken(token);
+      if (localPayload) {
+        const dbUser = await getDbUserById(localPayload.userId);
+        return { user: dbUser, token };
+      }
+      try {
+        const decoded = await adminAuth.verifyIdToken(token);
+        req.firebaseUser = decoded;
+        const dbUser = await getOrCreateDbUser(decoded);
+        return { user: dbUser, token };
+      } catch {
+        return { user: null };
+      }
+    }
+  }
+
+  const cookieToken = parseCookieHeader(req.headers.cookie, SESSION_COOKIE);
+  if (cookieToken) {
+    const localPayload = verifySessionToken(cookieToken);
+    if (localPayload) {
+      if (!passesCookieCsrfCheck(req)) {
+        return { user: null, csrfFailed: true };
+      }
+      const dbUser = await getDbUserById(localPayload.userId);
+      return { user: dbUser, token: cookieToken };
+    }
+  }
+
+  return { user: null };
+}
+
 export const requireAuth = async (
   req: AuthRequest,
   res: Response,
   next: NextFunction,
 ): Promise<void> => {
-  const authHeader = req.headers.authorization;
-  if (!authHeader || !authHeader.startsWith('Bearer ')) {
-    res.status(401).json({ error: 'Authentication required. Please sign in.' });
-    return;
-  }
-
-  const token = authHeader.slice('Bearer '.length).trim();
-  if (!token) {
-    res.status(401).json({ error: 'Authentication token is missing.' });
-    return;
-  }
-
   try {
-    const decoded = await adminAuth.verifyIdToken(token);
-    req.firebaseUser = decoded;
-    req.dbUser = await getOrCreateDbUser(decoded);
-    if (req.dbUser.status === 'suspended') {
+    const result = await resolveAuthenticatedUser(req);
+    if (result.csrfFailed) {
+      res.status(403).json({ error: 'Cross-origin request rejected.' });
+      return;
+    }
+    if (!result.user) {
+      res.status(401).json({ error: 'Authentication required. Please sign in.' });
+      return;
+    }
+    if (result.user.status === 'suspended') {
       res.status(403).json({ error: 'Your account is currently suspended. Contact AIF administration.' });
       return;
     }
+    req.dbUser = result.user;
+    req.authToken = result.token;
     next();
   } catch (error) {
     console.error('Auth verification error:', error);
@@ -183,18 +269,14 @@ export const optionalAuth = async (
   _res: Response,
   next: NextFunction,
 ): Promise<void> => {
-  const authHeader = req.headers.authorization;
-  if (authHeader && authHeader.startsWith('Bearer ')) {
-    const token = authHeader.slice('Bearer '.length).trim();
-    if (token) {
-      try {
-        const decoded = await adminAuth.verifyIdToken(token);
-        req.firebaseUser = decoded;
-        req.dbUser = await getOrCreateDbUser(decoded);
-      } catch {
-        // Proceed as unauthenticated for optional routes
-      }
+  try {
+    const result = await resolveAuthenticatedUser(req);
+    if (result.user && result.user.status !== 'suspended') {
+      req.dbUser = result.user;
+      req.authToken = result.token;
     }
+  } catch {
+    // Proceed as unauthenticated for optional routes
   }
   next();
 };

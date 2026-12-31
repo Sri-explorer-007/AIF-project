@@ -22,6 +22,7 @@ export interface UserProfile {
   showSocialLinks?: boolean;
   status: string;
   roles: string[];
+  mustChangePassword?: boolean;
   createdAt?: string;
 }
 
@@ -71,6 +72,8 @@ export interface Mentor {
   id: number;
   userId: number | null;
   name: string;
+  email?: string | null;
+  phone?: string | null;
   organization: string;
   designation: string;
   experienceYears: number | null;
@@ -79,7 +82,71 @@ export interface Mentor {
   availability: string | null;
   bio: string | null;
   photoUrl: string | null;
+  isActive?: boolean;
   isPublic: boolean;
+}
+
+export interface MeetingItem {
+  id: number;
+  title: string;
+  meetingType: string;
+  applicationId?: number | null;
+  applicationCode?: string | null;
+  startupId?: number | null;
+  startupName?: string | null;
+  applicantUserId?: number | null;
+  applicantName?: string | null;
+  evaluatorUserId?: number | null;
+  evaluatorName?: string | null;
+  mentorId?: number | null;
+  mentorName?: string | null;
+  scheduledAt: string;
+  venue: string | null;
+  onlineLink: string | null;
+  agenda: string;
+  notes: string | null;
+  outcomes: string | null;
+  status: string;
+  createdAt?: string;
+}
+
+export interface VisitorQrConfig {
+  id: number;
+  qrCodeToken: string;
+  label: string;
+  isActive: boolean;
+  updatedAt?: string;
+}
+
+export type CanonicalRole = 'admin' | 'incubator' | 'evaluator' | 'mentor' | 'visitor';
+
+export const CANONICAL_ROLE_LABELS: Record<CanonicalRole, string> = {
+  admin: 'Admin',
+  incubator: 'Incubator',
+  evaluator: 'Evaluator',
+  mentor: 'Mentor',
+  visitor: 'Visitor',
+};
+
+export const ADMIN_ROLE_LIST_REF = [
+  'admin',
+  'super_admin',
+  'director',
+  'incubation_manager',
+  'incubation_associate',
+  'office_staff',
+];
+
+export const EVALUATOR_ROLE_LIST = ['evaluator', 'committee_member'];
+
+export function getCanonicalRole(roles: string[]): CanonicalRole {
+  if (roles.some((r) => ADMIN_ROLE_LIST_REF.includes(r))) return 'admin';
+  if (roles.some((r) => EVALUATOR_ROLE_LIST.includes(r))) return 'evaluator';
+  if (roles.includes('mentor')) return 'mentor';
+  if (roles.includes('visitor') && !roles.some((r) => ['incubator', 'startup_founder', 'existing_company', 'student', 'agni_student', 'other_college_student', 'innovator', 'faculty', 'staff', 'industry_partner'].includes(r))) {
+    return 'visitor';
+  }
+  return 'incubator';
 }
 
 export interface IndustryPartner {
@@ -209,11 +276,19 @@ export interface ApplicationConfigField {
   placeholder?: string;
 }
 
+export interface EvaluationCriterionConfig {
+  key: string;
+  label: string;
+  max: number;
+}
+
 export interface ApplicationConfig {
   requirePan: boolean;
   requireIdDoc: boolean;
   requireCompanyRegForExisting: boolean;
   additionalFields: ApplicationConfigField[];
+  evaluationCriteria?: EvaluationCriterionConfig[];
+  evaluationMaxScore?: number;
 }
 
 export interface PublicCmsBlock {
@@ -242,49 +317,74 @@ export interface PublicBootstrapData {
 }
 
 export const ROLE_LABELS: Record<string, string> = {
-  super_admin: 'Super Admin',
-  director: 'CEO / Director',
-  incubation_manager: 'Incubation Manager',
-  incubation_associate: 'Incubation Associate',
-  office_staff: 'Office Staff (Admin)',
-  security: 'Security / Reception',
-  student: 'Student',
-  agni_student: 'Agni College Student',
-  other_college_student: 'Other College Student',
-  faculty: 'Faculty',
-  staff: 'Campus Staff',
-  startup_founder: 'Startup Founder',
-  existing_company: 'Existing Company',
-  innovator: 'Individual Innovator',
+  admin: 'Admin',
+  incubator: 'Incubator',
+  evaluator: 'Evaluator',
   mentor: 'Mentor',
-  committee_member: 'Evaluator / Committee',
   visitor: 'Visitor',
-  industry_partner: 'Industry Partner',
+  // Legacy role mappings rendered under the 5 canonical roles
+  super_admin: 'Admin',
+  director: 'Admin',
+  incubation_manager: 'Admin',
+  incubation_associate: 'Admin',
+  office_staff: 'Admin',
+  security: 'Admin',
+  committee_member: 'Evaluator',
+  student: 'Incubator',
+  agni_student: 'Incubator',
+  other_college_student: 'Incubator',
+  faculty: 'Incubator',
+  staff: 'Incubator',
+  startup_founder: 'Incubator',
+  existing_company: 'Incubator',
+  innovator: 'Incubator',
+  industry_partner: 'Incubator',
 };
 
 export const CATEGORY_LABELS: Record<string, string> = {
-  agni_student: 'Agni College Student',
-  other_college_student: 'Other College Student',
-  student: 'Student',
-  faculty: 'Faculty',
-  staff: 'Staff',
-  startup_founder: 'New Startup / Founder',
-  existing_company: 'Existing Company',
-  innovator: 'Individual Innovator',
-  mentor: 'Mentor',
-  industry_partner: 'Industry Partner',
+  agni_student: 'Agni College Students',
+  other_college_student: 'Other College Students',
+  existing_company: 'Existing Startup / Registered Company',
+  new_founder: 'Individual / New Founder',
+  startup_founder: 'Existing Startup / Registered Company',
+  innovator: 'Individual / New Founder',
+  student: 'Agni College Students',
   visitor: 'Visitor',
 };
 
+export const INCUBATOR_CATEGORIES = [
+  {
+    key: 'agni_student',
+    label: 'Agni College Students',
+    shortDesc: 'Current ACT students with register number, department, year, and startup idea.',
+  },
+  {
+    key: 'other_college_student',
+    label: 'Other College Students',
+    shortDesc: 'Students from external colleges/universities applying to AIF.',
+  },
+  {
+    key: 'existing_company',
+    label: 'Existing Startup / Registered Company',
+    shortDesc: 'Registered ventures with CIN/LLPIN, PAN, website, LinkedIn, and traction.',
+  },
+  {
+    key: 'new_founder',
+    label: 'Individual / New Founder',
+    shortDesc: 'Independent founders and innovators launching a new venture.',
+  },
+] as const;
+
 export const APPLICANT_TYPE_LABELS: Record<string, string> = {
-  agni_student: 'Agni College Student',
-  other_college_student: 'Other College Student',
-  existing_company: 'Existing Registered Company',
-  new_founder: 'New Founder',
-  existing_startup: 'Existing Startup',
+  agni_student: 'Agni College Students',
+  other_college_student: 'Other College Students',
+  existing_company: 'Existing Startup / Registered Company',
+  new_founder: 'Individual / New Founder',
+  existing_startup: 'Existing Startup / Registered Company',
 };
 
 export const ADMIN_ROLE_LIST = [
+  'admin',
   'super_admin',
   'director',
   'incubation_manager',
@@ -303,30 +403,37 @@ export const STAGE_LABELS: Record<string, string> = {
 };
 
 export const APP_STATUS_LABELS: Record<string, string> = {
-  draft: 'Draft',
-  submitted: 'Submitted',
-  verification: 'Document Verification',
-  screening: 'Initial Evaluation',
-  committee_evaluation: 'Committee Review',
-  presentation: 'Meeting / Interview',
-  agreement_pending: 'Agreement Signing',
-  agreement_signed: 'Agreement Signed',
+  draft: 'Registration Started',
+  submitted: 'Application Submitted',
+  verification: 'Admin Document Verification',
+  evaluator_assigned: 'Evaluator Assignment',
+  evaluation_in_progress: 'Evaluation in Progress',
+  evaluation_completed: 'Evaluation Completed',
+  admin_review: 'Admin Final Review',
+  screening: 'Evaluation in Progress',
+  committee_evaluation: 'Evaluation Completed',
+  presentation: 'Meeting Scheduled',
+  agreement_pending: 'Agreement Generation',
+  agreement_signed: 'Agreement Signing',
   approved: 'Final Approval',
   approved_conditions: 'Approved with Conditions',
+  onboarded: 'Incubation Onboarding',
   deferred: 'Deferred',
   rejected: 'Rejected',
   info_required: 'Correction Required',
 };
 
 export const TRACKING_STEPS = [
-  { id: 'registration_started', label: 'Registration Started' },
+  { id: 'draft', label: 'Registration Started' },
   { id: 'submitted', label: 'Application Submitted' },
-  { id: 'verification', label: 'Document Verification' },
-  { id: 'screening', label: 'Initial Evaluation' },
-  { id: 'committee_evaluation', label: 'Committee Review' },
-  { id: 'presentation', label: 'Meeting / Interview' },
-  { id: 'agreement_generation', label: 'Agreement Generation' },
-  { id: 'agreement_signing', label: 'Agreement Signing' },
+  { id: 'verification', label: 'Admin Document Verification' },
+  { id: 'evaluator_assigned', label: 'Evaluator Assignment' },
+  { id: 'evaluation_in_progress', label: 'Evaluation in Progress' },
+  { id: 'evaluation_completed', label: 'Evaluation Completed' },
+  { id: 'admin_review', label: 'Admin Final Review' },
+  { id: 'presentation', label: 'Meeting Scheduled' },
+  { id: 'agreement_pending', label: 'Agreement Generation' },
+  { id: 'agreement_signed', label: 'Agreement Signing' },
   { id: 'approved', label: 'Final Approval' },
-  { id: 'onboarding', label: 'Incubation Onboarding' },
+  { id: 'onboarded', label: 'Incubation Onboarding' },
 ] as const;

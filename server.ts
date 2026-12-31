@@ -14,6 +14,7 @@ import {
   agreementTemplates,
   agreements,
   announcementsResources,
+  applicationEvaluators,
   assets,
   attendanceRecords,
   auditLogs,
@@ -28,6 +29,7 @@ import {
   financeRecords,
   galleryItems,
   industryPartners,
+  meetings,
   mentorAssignments,
   mentorMeetings,
   mentors,
@@ -41,21 +43,33 @@ import {
   systemSettings,
   userRoles,
   users,
+  visitorQrConfig,
   visitors,
 } from './src/db/schema.ts';
 import { ensureInstitutionalSeed } from './src/db/seed.ts';
 import {
   ADMIN_ROLES,
+  BOOTSTRAP_ADMIN_EMAIL,
   COMMITTEE_ROLES,
   SECURITY_ROLES,
   generateQrToken,
   generateRefCode,
+  getDbUserById,
   optionalAuth,
   requireAuth,
   requireRoles,
   type AuthRequest,
 } from './src/middleware/auth.ts';
 import { createNotification, logAudit } from './src/server/audit.ts';
+import {
+  buildSessionCookie,
+  clearSessionCookie,
+  renameLocalCredential,
+  safeCompareStrings,
+  setLocalCredential,
+  signSessionToken,
+  verifyLocalCredential,
+} from './src/server/localAuth.ts';
 
 dotenv.config();
 
@@ -84,7 +98,13 @@ function isAdmin(req: AuthRequest): boolean {
 }
 
 function isEvaluator(req: AuthRequest): boolean {
-  return Boolean(req.dbUser?.roles.includes('committee_member'));
+  return Boolean(
+    req.dbUser?.roles.some((r) => r === 'evaluator' || r === 'committee_member'),
+  );
+}
+
+function isMentorUser(req: AuthRequest): boolean {
+  return Boolean(req.dbUser?.roles.includes('mentor'));
 }
 
 // Mask PAN so plaintext PAN numbers are never exposed in logs or public endpoints
@@ -189,6 +209,144 @@ app.get('/api/public/application-config', async (_req, res) => {
   }
 });
 
+// Active Admin-created Mentors only (used in Incubator registration mentor selection)
+app.get('/api/public/active-mentors', async (_req, res) => {
+  try {
+    const rows = await db
+      .select({
+        id: mentors.id,
+        name: mentors.name,
+        organization: mentors.organization,
+        designation: mentors.designation,
+        experienceYears: mentors.experienceYears,
+        expertise: mentors.expertise,
+        specialization: mentors.specialization,
+        availability: mentors.availability,
+        bio: mentors.bio,
+        photoUrl: mentors.photoUrl,
+      })
+      .from(mentors)
+      .where(and(eq(mentors.isActive, true), eq(mentors.isPublic, true)))
+      .orderBy(asc(mentors.name));
+    res.json({ mentors: rows });
+  } catch (error) {
+    handleDbError(res, 'Failed to load active mentors', error);
+  }
+});
+
+// Public check for the single common Visitor Registration QR (NEVER grants gate entry)
+app.get('/api/public/visitor-qr-status', async (req, res) => {
+  try {
+    const code = String(req.query['code'] || '').trim();
+    const [config] = code
+      ? await db.select().from(visitorQrConfig).where(eq(visitorQrConfig.qrCodeToken, code)).limit(1)
+      : await db.select().from(visitorQrConfig).orderBy(desc(visitorQrConfig.id)).limit(1);
+    if (!config) {
+      res.status(404).json({ active: false, error: 'Visitor registration QR is not configured yet.' });
+      return;
+    }
+    if (code && config.qrCodeToken !== code) {
+      res.status(404).json({ active: false, error: 'This Visitor Registration QR code is no longer valid.' });
+      return;
+    }
+    res.json({
+      active: Boolean(config.isActive),
+      label: config.label,
+      qrCodeToken: config.qrCodeToken,
+    });
+  } catch (error) {
+    handleDbError(res, 'Failed to verify visitor registration QR', error);
+  }
+});
+
+// Public Visitor Registration opened from the Common Visitor QR -> creates unique temporary Gate Pass QR
+const commonVisitorRegisterSchema = z.object({
+  qrCodeToken: z.string().trim().max(100).optional().default(''),
+  name: z.string().trim().min(2).max(140),
+  phone: z.string().trim().min(6).max(25),
+  email: z.string().trim().email().max(180).optional().or(z.literal('')).default(''),
+  organization: z.string().trim().max(160).optional().default(''),
+  purpose: z.string().trim().min(3).max(300),
+  hostName: z.string().trim().min(2).max(140),
+  notes: z.string().trim().max(500).optional().default(''),
+  expectedDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+  expectedTime: z.string().max(16).optional(),
+  groupSize: z.number().int().min(1).max(50).optional().default(1),
+  photoUrl: z.string().max(1_500_000).optional().default(''),
+});
+
+app.post('/api/public/visitor-register', optionalAuth, async (req: AuthRequest, res) => {
+  try {
+    const parsed = commonVisitorRegisterSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message || 'Please complete all required visitor fields.' });
+      return;
+    }
+    const data = parsed.data;
+    // Validate common QR config if provided
+    if (data.qrCodeToken) {
+      const [cfg] = await db
+        .select()
+        .from(visitorQrConfig)
+        .where(eq(visitorQrConfig.qrCodeToken, data.qrCodeToken))
+        .limit(1);
+      if (!cfg || !cfg.isActive) {
+        res.status(403).json({
+          error: 'This visitor registration QR code is inactive or expired. Please contact AIF reception.',
+        });
+        return;
+      }
+    }
+    const expectedDate = data.expectedDate || new Date().toISOString().slice(0, 10);
+    const expectedTime = data.expectedTime || new Date().toTimeString().slice(0, 5);
+    const passToken = generateQrToken('VIS');
+    const expiresAt = new Date(`${expectedDate}T23:59:59`);
+    const safeExpires = Number.isNaN(expiresAt.getTime()) ? new Date(Date.now() + 86400000) : expiresAt;
+
+    const [created] = await db
+      .insert(visitors)
+      .values({
+        userId: req.dbUser?.id ?? null,
+        name: data.name,
+        phone: data.phone,
+        email: data.email.toLowerCase(),
+        organization: data.organization,
+        purpose: data.purpose,
+        hostName: data.hostName,
+        notes: data.notes,
+        expectedDate,
+        expectedTime,
+        visitorType: data.qrCodeToken ? 'walk_in' : 'pre_registered',
+        groupSize: data.groupSize,
+        photoUrl: data.photoUrl,
+        status: 'pending',
+        passToken,
+        passExpiresAt: safeExpires,
+      })
+      .returning();
+
+    await createNotification({
+      targetRole: 'admin',
+      title: 'New Visitor Registration',
+      message: `${data.name} (${data.organization || 'Visitor'}) registered to meet ${data.hostName}. Pass: ${passToken}`,
+      category: 'visitor',
+    });
+
+    await logAudit({
+      actorUserId: req.dbUser?.id ?? null,
+      actorEmail: data.email || data.phone,
+      action: 'visitor_registered_via_qr',
+      entityType: 'visitor',
+      entityId: created.id,
+      details: { passToken, hostName: data.hostName, usedCommonQr: Boolean(data.qrCodeToken) },
+    });
+
+    res.status(201).json({ visitor: created });
+  } catch (error) {
+    handleDbError(res, 'Failed to register visitor', error);
+  }
+});
+
 const contactSchema = z.object({
   name: z.string().trim().min(2).max(120),
   email: z.string().trim().email().max(180),
@@ -222,13 +380,10 @@ const registrationSchema = z.object({
     'student',
     'agni_student',
     'other_college_student',
-    'faculty',
-    'staff',
     'startup_founder',
     'existing_company',
+    'new_founder',
     'innovator',
-    'mentor',
-    'industry_partner',
     'visitor',
   ]),
   applicantName: z.string().trim().min(2).max(140),
@@ -374,9 +529,316 @@ app.post('/api/public/registrations', optionalAuth, async (req: AuthRequest, res
   }
 });
 
+// -------------------- Primary Admin First-Run Bootstrap --------------------
+const ADMIN_BOOTSTRAP_CLAIMED_KEY = 'admin_bootstrap_claimed';
+
+async function upsertBootstrapAdminDbRecord(fbUid: string, email: string): Promise<number> {
+  const normalizedEmail = email.toLowerCase();
+  let [userRow] = await db.select().from(users).where(eq(users.email, normalizedEmail)).limit(1);
+  if (!userRow) {
+    const [inserted] = await db
+      .insert(users)
+      .values({
+        uid: fbUid,
+        email: normalizedEmail,
+        fullName: 'AIF Administrator',
+        category: 'admin',
+        department: 'AIF Administration',
+        qrToken: generateQrToken('AIF'),
+        status: 'active',
+      })
+      .onConflictDoUpdate({
+        target: users.uid,
+        set: { email: normalizedEmail, status: 'active', category: 'admin', updatedAt: new Date() },
+      })
+      .returning();
+    userRow = inserted;
+  } else {
+    const [updated] = await db
+      .update(users)
+      .set({ status: 'active', category: 'admin', updatedAt: new Date() })
+      .where(eq(users.id, userRow.id))
+      .returning();
+    userRow = updated;
+  }
+
+  await db
+    .insert(userRoles)
+    .values([
+      { userId: userRow.id, role: 'admin' },
+      { userId: userRow.id, role: 'super_admin' },
+    ])
+    .onConflictDoNothing();
+
+  return userRow.id;
+}
+
+async function ensureEnvBootstrapAdmin(): Promise<void> {
+  const envPass = process.env['AIF_ADMIN_BOOTSTRAP_PASSWORD'];
+  if (!envPass || envPass.length < 6) return;
+  try {
+    const uid = `local_admin_${crypto.createHash('sha256').update(BOOTSTRAP_ADMIN_EMAIL).digest('hex').slice(0, 12)}`;
+    await upsertBootstrapAdminDbRecord(uid, BOOTSTRAP_ADMIN_EMAIL);
+    await setLocalCredential(BOOTSTRAP_ADMIN_EMAIL, envPass);
+    console.log(`Primary admin account ready for ${BOOTSTRAP_ADMIN_EMAIL}`);
+  } catch (err: any) {
+    console.warn('Skipped primary admin bootstrap:', err?.message || err);
+  }
+}
+
+app.get('/api/admin/bootstrap-status', async (_req, res) => {
+  try {
+    const envPass = process.env['AIF_ADMIN_BOOTSTRAP_PASSWORD'];
+    if (envPass && envPass.length >= 6) {
+      res.json({ needsSetup: false, adminEmail: BOOTSTRAP_ADMIN_EMAIL });
+      return;
+    }
+    const [claimed] = await db
+      .select()
+      .from(systemSettings)
+      .where(eq(systemSettings.key, ADMIN_BOOTSTRAP_CLAIMED_KEY))
+      .limit(1);
+    res.json({ needsSetup: !claimed, adminEmail: BOOTSTRAP_ADMIN_EMAIL });
+  } catch (error) {
+    handleDbError(res, 'Failed to check admin setup status', error);
+  }
+});
+
+app.post('/api/admin/bootstrap-claim', async (req, res) => {
+  const envPass = process.env['AIF_ADMIN_BOOTSTRAP_PASSWORD'];
+  if (envPass && envPass.length >= 6) {
+    res.status(403).json({ error: 'Admin account is already configured.' });
+    return;
+  }
+
+  const schema = z.object({
+    email: z.string().trim().email().max(180),
+    password: z.string().min(8).max(128),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: 'Provide the authorized admin email and a password of at least 8 characters.' });
+    return;
+  }
+
+  const normalizedEmail = parsed.data.email.toLowerCase();
+  if (normalizedEmail !== BOOTSTRAP_ADMIN_EMAIL) {
+    res.status(403).json({ error: 'Only the configured primary administrator email can complete first-run setup.' });
+    return;
+  }
+
+  let lockAcquired = false;
+  try {
+    const [inserted] = await db
+      .insert(systemSettings)
+      .values({
+        key: ADMIN_BOOTSTRAP_CLAIMED_KEY,
+        value: { email: normalizedEmail, claimedAt: new Date().toISOString() },
+      })
+      .onConflictDoNothing()
+      .returning();
+    if (!inserted) {
+      res.status(409).json({ error: 'Initial admin setup has already been completed.' });
+      return;
+    }
+    lockAcquired = true;
+    const localUid = `local_admin_${crypto.randomBytes(6).toString('hex')}`;
+    const userId = await upsertBootstrapAdminDbRecord(localUid, normalizedEmail);
+    await setLocalCredential(normalizedEmail, parsed.data.password);
+
+    const profile = await getDbUserById(userId);
+    const token = signSessionToken({
+      uid: profile!.uid,
+      userId: profile!.id,
+      email: profile!.email,
+    });
+
+    await logAudit({
+      actorUserId: profile!.id,
+      actorEmail: normalizedEmail,
+      action: 'admin_bootstrap_claimed',
+      entityType: 'user',
+      entityId: profile!.id,
+      details: { email: normalizedEmail },
+    });
+
+    res.setHeader('Set-Cookie', buildSessionCookie(token));
+    res.status(201).json({ ok: true, token, user: profile });
+  } catch (error) {
+    if (lockAcquired) {
+      await db.delete(systemSettings).where(eq(systemSettings.key, ADMIN_BOOTSTRAP_CLAIMED_KEY)).catch(() => {});
+    }
+    handleDbError(res, 'Failed to initialize administrator account', error);
+  }
+});
+
+// -------------------- Email & Password Authentication --------------------
+app.post('/api/auth/login', async (req, res) => {
+  try {
+    const schema = z.object({
+      email: z.string().trim().email().max(180),
+      password: z.string().min(1).max(128),
+    });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Please enter a valid email and password.' });
+      return;
+    }
+    const email = parsed.data.email.toLowerCase();
+    const password = parsed.data.password;
+
+    const envPass = process.env['AIF_ADMIN_BOOTSTRAP_PASSWORD'];
+    const envOverrideMatch =
+      Boolean(envPass && envPass.length >= 6) &&
+      email === BOOTSTRAP_ADMIN_EMAIL &&
+      safeCompareStrings(password, envPass!);
+
+    const valid = envOverrideMatch || (await verifyLocalCredential(email, password));
+    if (!valid) {
+      res.status(401).json({ error: 'Invalid email or password.', code: 'auth/invalid-credential' });
+      return;
+    }
+
+    if (envOverrideMatch) {
+      const uid = `local_admin_${crypto.createHash('sha256').update(email).digest('hex').slice(0, 12)}`;
+      await upsertBootstrapAdminDbRecord(uid, email);
+    }
+
+    const [userRow] = await db.select().from(users).where(eq(users.email, email)).limit(1);
+    if (!userRow) {
+      res.status(401).json({ error: 'Account not found.', code: 'auth/user-not-found' });
+      return;
+    }
+    if (userRow.status === 'suspended') {
+      res.status(403).json({ error: 'Your account is currently suspended. Contact AIF administration.' });
+      return;
+    }
+
+    const profile = await getDbUserById(userRow.id);
+    const pending = await getPendingPasswordResets();
+    const token = signSessionToken({
+      uid: profile!.uid,
+      userId: profile!.id,
+      email: profile!.email,
+    });
+
+    res.setHeader('Set-Cookie', buildSessionCookie(token));
+    res.json({
+      token,
+      user: { ...profile, mustChangePassword: Boolean(pending[email]) },
+    });
+  } catch (error) {
+    handleDbError(res, 'Failed to sign in', error);
+  }
+});
+
+app.get('/api/auth/session', optionalAuth, async (req: AuthRequest, res) => {
+  if (!req.dbUser) {
+    res.json({ user: null, token: null });
+    return;
+  }
+  const pending = await getPendingPasswordResets();
+  const token =
+    req.authToken ||
+    signSessionToken({
+      uid: req.dbUser.uid,
+      userId: req.dbUser.id,
+      email: req.dbUser.email,
+    });
+  res.json({
+    token,
+    user: {
+      ...req.dbUser,
+      mustChangePassword: Boolean(pending[req.dbUser.email.toLowerCase()]),
+    },
+  });
+});
+
+app.post('/api/auth/logout', (_req, res) => {
+  res.setHeader('Set-Cookie', clearSessionCookie());
+  res.json({ ok: true });
+});
+
+app.post('/api/me/change-password', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    const schema = z.object({
+      newPassword: z.string().min(8, 'Password must be at least 8 characters.').max(128),
+    });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid password.' });
+      return;
+    }
+    const email = req.dbUser!.email.toLowerCase();
+    await setLocalCredential(email, parsed.data.newPassword);
+    await setPendingPasswordReset(email, false);
+    res.json({ ok: true });
+  } catch (error) {
+    handleDbError(res, 'Failed to update password', error);
+  }
+});
+
 // -------------------- Current User & Dashboard --------------------
+// Helper: track accounts created with a temporary password in systemSettings (never stores passwords)
+const PENDING_RESET_KEY = 'pending_password_resets';
+async function getPendingPasswordResets(): Promise<Record<string, boolean>> {
+  const [row] = await db
+    .select()
+    .from(systemSettings)
+    .where(eq(systemSettings.key, PENDING_RESET_KEY))
+    .limit(1);
+  if (!row?.value || typeof row.value !== 'object') return {};
+  const result: Record<string, boolean> = {};
+  for (const [k, v] of Object.entries(row.value)) {
+    if (v === true) result[k] = true;
+  }
+  return result;
+}
+
+async function setPendingPasswordReset(email: string, required: boolean) {
+  const map = await getPendingPasswordResets();
+  const normalized = email.toLowerCase();
+  if (required) map[normalized] = true;
+  else delete map[normalized];
+  const valuePayload: Record<string, unknown> = { ...map };
+  const [existing] = await db
+    .select()
+    .from(systemSettings)
+    .where(eq(systemSettings.key, PENDING_RESET_KEY))
+    .limit(1);
+  if (existing) {
+    await db
+      .update(systemSettings)
+      .set({ value: valuePayload, updatedAt: new Date() })
+      .where(eq(systemSettings.key, PENDING_RESET_KEY));
+  } else {
+    await db.insert(systemSettings).values({
+      key: PENDING_RESET_KEY,
+      value: valuePayload,
+    });
+  }
+}
+
 app.get('/api/me', requireAuth, async (req: AuthRequest, res) => {
-  res.json({ user: req.dbUser });
+  const pending = await getPendingPasswordResets();
+  const mustChangePassword = Boolean(pending[req.dbUser!.email.toLowerCase()]);
+  res.json({ user: { ...req.dbUser, mustChangePassword } });
+});
+
+app.post('/api/me/password-changed', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    await setPendingPasswordReset(req.dbUser!.email, false);
+    await logAudit({
+      actorUserId: req.dbUser!.id,
+      actorEmail: req.dbUser!.email,
+      action: 'password_changed_first_login',
+      entityType: 'user',
+      entityId: req.dbUser!.id,
+    });
+    res.json({ ok: true });
+  } catch (error) {
+    handleDbError(res, 'Failed to clear password reset flag', error);
+  }
 });
 
 const optionalSafeUrl = z
@@ -812,6 +1274,10 @@ app.patch('/api/admin/users/:id/status', requireAuth, requireRoles(...ADMIN_ROLE
       res.status(404).json({ error: 'User not found.' });
       return;
     }
+    await db
+      .update(mentors)
+      .set({ isActive: status === 'active', isPublic: status === 'active' })
+      .where(eq(mentors.userId, id));
     await logAudit({
       actorUserId: req.dbUser!.id,
       actorEmail: req.dbUser!.email,
@@ -832,16 +1298,116 @@ app.patch('/api/admin/users/:id/status', requireAuth, requireRoles(...ADMIN_ROLE
   }
 });
 
+app.patch('/api/admin/users/:id', requireAuth, requireRoles(...ADMIN_ROLES), async (req: AuthRequest, res) => {
+  try {
+    const id = parseId(req.params.id);
+    if (!id) {
+      res.status(400).json({ error: 'Invalid user ID.' });
+      return;
+    }
+    const schema = z.object({
+      fullName: z.string().trim().min(2).max(140).optional(),
+      department: z.string().trim().max(120).optional(),
+      designation: z.string().trim().max(120).optional(),
+      email: z.string().trim().email().max(180).optional(),
+      status: z.enum(['active', 'suspended', 'pending', 'rejected']).optional(),
+      password: z.string().min(8).max(128).optional().or(z.literal('')),
+    });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid user details.' });
+      return;
+    }
+    const [existing] = await db.select().from(users).where(eq(users.id, id)).limit(1);
+    if (!existing) {
+      res.status(404).json({ error: 'User not found.' });
+      return;
+    }
+    const nextEmail = parsed.data.email ? parsed.data.email.toLowerCase() : existing.email;
+    const nextName = parsed.data.fullName ?? existing.fullName;
+    const nextDept = parsed.data.department ?? existing.department ?? '';
+    const nextDesig = parsed.data.designation ?? existing.designation ?? '';
+    const nextStatus = parsed.data.status ?? existing.status;
+    const newPassword = (parsed.data.password || '').trim();
+
+    if (nextEmail !== existing.email) {
+      await renameLocalCredential(existing.email, nextEmail);
+    }
+    if (newPassword) {
+      await setLocalCredential(nextEmail, newPassword);
+      await setPendingPasswordReset(nextEmail, true);
+    }
+
+    if (existing.uid && !existing.uid.startsWith('pending_') && !existing.uid.startsWith('local_')) {
+      try {
+        const fbUpdates: { displayName?: string; email?: string; disabled?: boolean; password?: string } = {
+          displayName: nextName,
+          disabled: nextStatus !== 'active',
+        };
+        if (nextEmail !== existing.email) fbUpdates.email = nextEmail;
+        if (newPassword) fbUpdates.password = newPassword;
+        await adminAuth.updateUser(existing.uid, fbUpdates);
+      } catch {
+        // Local scrypt credential already updated; skip unavailable Firebase Admin API
+      }
+    }
+
+    const [updated] = await db
+      .update(users)
+      .set({
+        fullName: nextName,
+        email: nextEmail,
+        department: nextDept,
+        designation: nextDesig,
+        status: nextStatus,
+        updatedAt: new Date(),
+      })
+      .where(eq(users.id, id))
+      .returning();
+
+    // Keep linked mentor profile synchronized
+    await db
+      .update(mentors)
+      .set({
+        name: nextName,
+        email: nextEmail,
+        designation: nextDesig || 'Mentor',
+        expertise: nextDept || 'Innovation',
+        isActive: nextStatus === 'active',
+        isPublic: nextStatus === 'active',
+      })
+      .where(eq(mentors.userId, id));
+
+    await logAudit({
+      actorUserId: req.dbUser!.id,
+      actorEmail: req.dbUser!.email,
+      action: 'user_updated',
+      entityType: 'user',
+      entityId: id,
+      details: { email: nextEmail, department: nextDept, designation: nextDesig, status: nextStatus, passwordChanged: Boolean(newPassword) },
+    });
+
+    res.json({ user: updated });
+  } catch (error) {
+    handleDbError(res, 'Failed to update user', error);
+  }
+});
+
 app.put(
   '/api/admin/users/:id/roles',
   requireAuth,
-  requireRoles('super_admin', 'director', 'incubation_manager'),
+  requireRoles(...ADMIN_ROLES),
   async (req: AuthRequest, res) => {
     try {
       const id = parseId(req.params.id);
       const schema = z.object({
         roles: z.array(
           z.enum([
+            'admin',
+            'incubator',
+            'evaluator',
+            'mentor',
+            'visitor',
             'super_admin',
             'director',
             'incubation_manager',
@@ -853,9 +1419,7 @@ app.put(
             'staff',
             'startup_founder',
             'innovator',
-            'mentor',
             'committee_member',
-            'visitor',
             'industry_partner',
           ]),
         ).min(1),
@@ -899,17 +1463,330 @@ app.put(
   },
 );
 
+// Super Admin / Admin: Provision Evaluator or Mentor account exclusively (NO public registration allowed)
+app.post(
+  '/api/admin/create-account',
+  requireAuth,
+  requireRoles(...ADMIN_ROLES),
+  async (req: AuthRequest, res) => {
+    try {
+      const schema = z.object({
+        fullName: z.string().trim().min(2).max(140),
+        email: z.string().trim().email().max(180),
+        phone: z.string().trim().max(30).optional().default(''),
+        role: z.enum(['evaluator', 'mentor']),
+        department: z.string().trim().max(120).optional().default(''),
+        organization: z.string().trim().max(160).optional().default('Agni Incubation Foundation'),
+        designation: z.string().trim().max(120).optional().default(''),
+        expertise: z.string().trim().max(240).optional().default(''),
+        specialization: z.string().trim().max(240).optional().default(''),
+        experienceYears: z.number().int().min(0).max(60).optional().default(5),
+        availability: z.string().trim().max(120).optional().default('Weekdays 2–5 PM'),
+        linkedinUrl: optionalSafeUrl.default(''),
+        bio: z.string().trim().max(1000).optional().default(''),
+        status: z.enum(['active', 'suspended']).optional().default('active'),
+        password: z.string().min(8, 'Temporary password must be at least 8 characters.').max(128).optional().or(z.literal('')),
+        isPublic: z.boolean().optional().default(true),
+      });
+      const parsed = schema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: parsed.error.issues[0]?.message || 'Provide valid account details.' });
+        return;
+      }
+      const data = parsed.data;
+      const email = data.email.toLowerCase();
+      const tempPassword = (data.password || '').trim();
+
+      // Store scrypt-hashed password immediately so the account can sign in without external console setup
+      let fbUid = `local_${crypto.randomBytes(8).toString('hex')}`;
+      let authCreated = false;
+      let authLinked = false;
+      let resetLink = '';
+      let authWarning = '';
+
+      if (tempPassword) {
+        await setLocalCredential(email, tempPassword);
+        await setPendingPasswordReset(email, true);
+        authCreated = true;
+        authLinked = true;
+      }
+
+      // Best-effort sync with Firebase Auth when Admin API is enabled
+      try {
+        const existingFb = await adminAuth.getUserByEmail(email);
+        fbUid = existingFb.uid;
+        authLinked = true;
+        const updates: { displayName?: string; disabled?: boolean; password?: string } = {
+          displayName: data.fullName,
+          disabled: data.status !== 'active',
+        };
+        if (tempPassword) updates.password = tempPassword;
+        await adminAuth.updateUser(fbUid, updates);
+      } catch (err: any) {
+        if (err?.code === 'auth/user-not-found') {
+          try {
+            const createPayload: {
+              email: string;
+              displayName: string;
+              disabled: boolean;
+              emailVerified: boolean;
+              password?: string;
+            } = {
+              email,
+              displayName: data.fullName,
+              disabled: data.status !== 'active',
+              emailVerified: false,
+            };
+            if (tempPassword) {
+              createPayload.password = tempPassword;
+            }
+            const createdFb = await adminAuth.createUser(createPayload);
+            fbUid = createdFb.uid;
+            authCreated = true;
+            authLinked = true;
+          } catch {
+            // Local credential remains active for Email/Password login
+          }
+        }
+      }
+
+      if (authLinked && !tempPassword) {
+        try {
+          resetLink = await adminAuth.generatePasswordResetLink(email);
+        } catch {
+          // Optional activation link generation
+        }
+      }
+
+      const [existing] = await db.select().from(users).where(eq(users.email, email)).limit(1);
+      let targetUser = existing;
+
+      if (!targetUser) {
+        const [inserted] = await db
+          .insert(users)
+          .values({
+            uid: fbUid,
+            email,
+            fullName: data.fullName,
+            phone: data.phone,
+            category: data.role,
+            department: data.department || data.expertise,
+            organization: data.organization,
+            designation: data.designation || (data.role === 'evaluator' ? 'Evaluator' : 'Mentor'),
+            linkedinUrl: data.linkedinUrl || '',
+            qrToken: generateQrToken('AIF'),
+            status: data.status,
+          })
+          .returning();
+        targetUser = inserted;
+      } else {
+        const [updatedUser] = await db
+          .update(users)
+          .set({
+            uid: authLinked ? fbUid : targetUser.uid,
+            fullName: data.fullName,
+            phone: data.phone || targetUser.phone,
+            department: data.department || data.expertise || targetUser.department,
+            organization: data.organization || targetUser.organization,
+            designation: data.designation || targetUser.designation,
+            linkedinUrl: data.linkedinUrl || targetUser.linkedinUrl,
+            status: data.status,
+            updatedAt: new Date(),
+          })
+          .where(eq(users.id, targetUser.id))
+          .returning();
+        targetUser = updatedUser;
+      }
+
+      // Assign the canonical role
+      await db
+        .insert(userRoles)
+        .values({
+          userId: targetUser.id,
+          role: data.role,
+          assignedBy: req.dbUser!.id,
+        })
+        .onConflictDoNothing();
+
+      let mentorProfile = null;
+      if (data.role === 'mentor') {
+        const [existingMentor] = await db
+          .select()
+          .from(mentors)
+          .where(eq(mentors.userId, targetUser.id))
+          .limit(1);
+        if (existingMentor) {
+          const [updatedMentor] = await db
+            .update(mentors)
+            .set({
+              name: data.fullName,
+              email,
+              phone: data.phone,
+              organization: data.organization || existingMentor.organization,
+              designation: data.designation || existingMentor.designation,
+              expertise: data.expertise || existingMentor.expertise,
+              specialization: data.specialization || existingMentor.specialization,
+              experienceYears: data.experienceYears,
+              availability: data.availability || existingMentor.availability,
+              bio: data.bio || existingMentor.bio,
+              isActive: data.status === 'active',
+              isPublic: data.isPublic,
+            })
+            .where(eq(mentors.id, existingMentor.id))
+            .returning();
+          mentorProfile = updatedMentor;
+        } else {
+          const [createdMentor] = await db
+            .insert(mentors)
+            .values({
+              userId: targetUser.id,
+              name: data.fullName,
+              email,
+              phone: data.phone,
+              organization: data.organization || 'Agni Incubation Foundation',
+              designation: data.designation || 'Mentor',
+              experienceYears: data.experienceYears,
+              expertise: data.expertise || 'Startup Mentoring',
+              specialization: data.specialization || '',
+              availability: data.availability || 'By Appointment',
+              bio: data.bio || '',
+              isActive: data.status === 'active',
+              isPublic: data.isPublic,
+            })
+            .returning();
+          mentorProfile = createdMentor;
+        }
+      }
+
+      await logAudit({
+        actorUserId: req.dbUser!.id,
+        actorEmail: req.dbUser!.email,
+        action: `${data.role}_account_created`,
+        entityType: 'user',
+        entityId: targetUser.id,
+        details: { email, role: data.role, authCreated, authLinked, tempPasswordSet: Boolean(tempPassword), status: data.status },
+      });
+
+      res.status(201).json({
+        user: targetUser,
+        mentor: mentorProfile,
+        role: data.role,
+        authCreated,
+        authLinked,
+        tempPasswordSet: Boolean(tempPassword),
+        resetLink: resetLink || null,
+        authWarning: authWarning || null,
+      });
+    } catch (error) {
+      handleDbError(res, 'Failed to create account', error);
+    }
+  },
+);
+
+// Admin: Reset credentials (set new temporary password OR generate activation/reset link)
+app.post(
+  '/api/admin/users/:id/reset-credentials',
+  requireAuth,
+  requireRoles(...ADMIN_ROLES),
+  async (req: AuthRequest, res) => {
+    try {
+      const id = parseId(req.params.id);
+      if (!id) {
+        res.status(400).json({ error: 'Invalid user ID.' });
+        return;
+      }
+      const schema = z.object({
+        password: z.string().min(8, 'Password must be at least 8 characters.').max(128).optional().or(z.literal('')),
+      });
+      const parsed = schema.safeParse(req.body || {});
+      if (!parsed.success) {
+        res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid password.' });
+        return;
+      }
+      const [target] = await db.select().from(users).where(eq(users.id, id)).limit(1);
+      if (!target) {
+        res.status(404).json({ error: 'User account not found.' });
+        return;
+      }
+      const newPassword = (parsed.data.password || '').trim();
+      let fbUid = target.uid;
+      if (newPassword) {
+        await setLocalCredential(target.email, newPassword);
+        await setPendingPasswordReset(target.email, true);
+      }
+      if (target.uid && !target.uid.startsWith('local_') && !target.uid.startsWith('pending_')) {
+        try {
+          const fbUser = await adminAuth.getUserByEmail(target.email);
+          fbUid = fbUser.uid;
+          if (newPassword) {
+            await adminAuth.updateUser(fbUid, { password: newPassword });
+          }
+        } catch {
+          // Local scrypt credential updated; skip unavailable Firebase Admin API
+        }
+      }
+
+      if (fbUid !== target.uid) {
+        await db.update(users).set({ uid: fbUid, updatedAt: new Date() }).where(eq(users.id, id));
+      }
+
+      let resetLink = '';
+      if (!newPassword) {
+        resetLink = await adminAuth.generatePasswordResetLink(target.email);
+      }
+
+      await logAudit({
+        actorUserId: req.dbUser!.id,
+        actorEmail: req.dbUser!.email,
+        action: newPassword ? 'credentials_temp_password_reset' : 'credentials_reset_link_generated',
+        entityType: 'user',
+        entityId: id,
+        details: { email: target.email },
+      });
+
+      res.json({
+        ok: true,
+        tempPasswordSet: Boolean(newPassword),
+        resetLink: resetLink || null,
+      });
+    } catch (error) {
+      handleDbError(res, 'Failed to reset credentials', error);
+    }
+  },
+);
+
+// List Admin-created Evaluator accounts for multi-evaluator assignment
+app.get('/api/admin/evaluators', requireAuth, requireRoles(...ADMIN_ROLES), async (_req, res) => {
+  try {
+    const roleRows = await db
+      .select({ userId: userRoles.userId, role: userRoles.role })
+      .from(userRoles)
+      .where(or(eq(userRoles.role, 'evaluator'), eq(userRoles.role, 'committee_member')));
+    const ids = Array.from(new Set(roleRows.map((r) => r.userId)));
+    if (ids.length === 0) {
+      res.json({ evaluators: [] });
+      return;
+    }
+    const allUsers = await db.select().from(users).orderBy(asc(users.fullName));
+    const filtered = allUsers.filter((u) => ids.includes(u.id));
+    res.json({ evaluators: filtered });
+  } catch (error) {
+    handleDbError(res, 'Failed to load evaluators', error);
+  }
+});
+
 // Super Admin only: Provision a new Admin account (never exposed through public registration)
 app.post(
   '/api/admin/create-admin',
   requireAuth,
-  requireRoles('super_admin'),
+  requireRoles('super_admin', 'admin'),
   async (req: AuthRequest, res) => {
     try {
       const schema = z.object({
         fullName: z.string().trim().min(2).max(140),
         email: z.string().trim().email().max(180),
         role: z.enum([
+          'admin',
           'super_admin',
           'director',
           'incubation_manager',
@@ -934,7 +1811,7 @@ app.post(
           const fbRecord = await adminAuth.getUserByEmail(email);
           fbUid = fbRecord.uid;
         } catch {
-          // Account will link seamlessly once the admin signs in with Google/Firebase
+          // Account will link seamlessly once the admin signs in with email and password
         }
         const [inserted] = await db
           .insert(users)
@@ -942,7 +1819,7 @@ app.post(
             uid: fbUid,
             email,
             fullName: parsed.data.fullName,
-            category: 'staff',
+            category: 'admin',
             department: parsed.data.department,
             qrToken: generateQrToken('AIF'),
             status: 'active',
@@ -1071,6 +1948,9 @@ app.get('/api/startup-applications', requireAuth, async (req: AuthRequest, res) 
       meetingScheduledAt: startupApplications.meetingScheduledAt,
       meetingNotes: startupApplications.meetingNotes,
       assignedEvaluatorId: startupApplications.assignedEvaluatorId,
+      selectedMentorId: startupApplications.selectedMentorId,
+      assignedMentorId: startupApplications.assignedMentorId,
+      scoresReleased: startupApplications.scoresReleased,
       correctionRequest: startupApplications.correctionRequest,
       customFields: startupApplications.customFields,
       step1Details: startupApplications.step1Details,
@@ -1084,27 +1964,101 @@ app.get('/api/startup-applications', requireAuth, async (req: AuthRequest, res) 
       updatedAt: startupApplications.updatedAt,
     };
 
-    const rows = admin
-      ? await db
-          .select(selectFields)
-          .from(startupApplications)
-          .innerJoin(users, eq(startupApplications.userId, users.id))
-          .orderBy(desc(startupApplications.updatedAt))
-      : evaluator
-        ? await db
-            .select(selectFields)
-            .from(startupApplications)
-            .innerJoin(users, eq(startupApplications.userId, users.id))
-            .where(eq(startupApplications.assignedEvaluatorId, req.dbUser!.id))
-            .orderBy(desc(startupApplications.updatedAt))
-        : await db
-            .select(selectFields)
-            .from(startupApplications)
-            .innerJoin(users, eq(startupApplications.userId, users.id))
-            .where(eq(startupApplications.userId, req.dbUser!.id))
-            .orderBy(desc(startupApplications.updatedAt));
+    const [allApps, evalAssignments, allEvals, allMentors, allUsers] = await Promise.all([
+      db
+        .select(selectFields)
+        .from(startupApplications)
+        .innerJoin(users, eq(startupApplications.userId, users.id))
+        .orderBy(desc(startupApplications.updatedAt)),
+      db.select().from(applicationEvaluators),
+      db.select().from(evaluations).orderBy(desc(evaluations.updatedAt)),
+      db.select().from(mentors),
+      db.select({ id: users.id, fullName: users.fullName, email: users.email }).from(users),
+    ]);
 
-    res.json({ applications: rows });
+    const userMap = new Map(allUsers.map((u) => [u.id, u]));
+    const mentorMap = new Map(allMentors.map((m) => [m.id, m]));
+
+    const myAssignedAppIds = new Set<number>();
+    if (evaluator) {
+      for (const ae of evalAssignments) {
+        if (ae.evaluatorUserId === req.dbUser!.id) myAssignedAppIds.add(ae.applicationId);
+      }
+      for (const a of allApps) {
+        if (a.assignedEvaluatorId === req.dbUser!.id) myAssignedAppIds.add(a.id);
+      }
+    }
+
+    const filtered = admin
+      ? allApps
+      : evaluator
+        ? allApps.filter((a) => myAssignedAppIds.has(a.id))
+        : allApps.filter((a) => a.userId === req.dbUser!.id);
+
+    const enriched = filtered.map((app) => {
+      const assignedIds = new Set<number>();
+      if (app.assignedEvaluatorId) assignedIds.add(app.assignedEvaluatorId);
+      for (const ae of evalAssignments) {
+        if (ae.applicationId === app.id) assignedIds.add(ae.evaluatorUserId);
+      }
+      const assignedEvaluators = Array.from(assignedIds)
+        .map((uid) => {
+          const u = userMap.get(uid);
+          const ev = allEvals.find((e) => e.applicationId === app.id && e.evaluatorUserId === uid);
+          return u
+            ? {
+                userId: u.id,
+                fullName: u.fullName,
+                email: u.email,
+                evaluationStatus: ev ? ev.status : 'assigned',
+                totalScore: ev ? ev.totalScore || (ev.innovationScore + ev.marketScore + ev.teamScore + ev.feasibilityScore) : null,
+              }
+            : null;
+        })
+        .filter(Boolean);
+
+      const appEvals = allEvals.filter((e) => e.applicationId === app.id);
+      const visibleEvals = admin
+        ? appEvals
+        : evaluator
+          ? appEvals.filter((e) => e.evaluatorUserId === req.dbUser!.id)
+          : app.scoresReleased
+            ? appEvals.filter((e) => e.status === 'submitted')
+            : [];
+
+      const submittedEvals = appEvals.filter((e) => e.status === 'submitted');
+      const avgScore =
+        submittedEvals.length > 0
+          ? Math.round(
+              submittedEvals.reduce(
+                (acc, e) => acc + (e.totalScore || e.innovationScore + e.marketScore + e.teamScore + e.feasibilityScore),
+                0,
+              ) / submittedEvals.length,
+            )
+          : null;
+
+      return {
+        ...app,
+        assignedEvaluators,
+        selectedMentor: app.selectedMentorId ? mentorMap.get(app.selectedMentorId) || null : null,
+        assignedMentor: app.assignedMentorId ? mentorMap.get(app.assignedMentorId) || null : null,
+        evaluations: visibleEvals,
+        evaluationSummary:
+          admin || app.scoresReleased
+            ? {
+                assignedCount: assignedEvaluators.length,
+                submittedCount: submittedEvals.length,
+                averageScore: avgScore,
+              }
+            : {
+                assignedCount: assignedEvaluators.length,
+                submittedCount: submittedEvals.length,
+                averageScore: null,
+              },
+      };
+    });
+
+    res.json({ applications: enriched });
   } catch (error) {
     handleDbError(res, 'Failed to load startup applications', error);
   }
@@ -1117,6 +2071,7 @@ const appUpsertSchema = z.object({
     .enum(['agni_student', 'other_college_student', 'existing_company', 'new_founder', 'existing_startup'])
     .optional()
     .default('agni_student'),
+  selectedMentorId: z.number().int().positive().nullable().optional(),
   panNumber: z.string().max(30).optional().default(''),
   step1Details: z.record(z.string(), z.unknown()).optional().default({}),
   step2Team: z.array(z.record(z.string(), z.unknown())).optional().default([]),
@@ -1312,12 +2267,170 @@ app.patch('/api/startup-applications/:id/verify', requireAuth, requireRoles(...C
   }
 });
 
+// Admin assigns one or multiple Evaluators to an application
+app.post('/api/startup-applications/:id/evaluators', requireAuth, requireRoles(...ADMIN_ROLES), async (req: AuthRequest, res) => {
+  try {
+    const id = parseId(req.params.id);
+    const schema = z.object({
+      evaluatorUserIds: z.array(z.number().int().positive()).min(1),
+    });
+    const parsed = schema.safeParse(req.body);
+    if (!id || !parsed.success) {
+      res.status(400).json({ error: 'Select at least one evaluator.' });
+      return;
+    }
+    const [appRow] = await db.select().from(startupApplications).where(eq(startupApplications.id, id)).limit(1);
+    if (!appRow) {
+      res.status(404).json({ error: 'Application not found.' });
+      return;
+    }
+
+    await db.transaction(async (tx) => {
+      await tx.delete(applicationEvaluators).where(eq(applicationEvaluators.applicationId, id));
+      await tx.insert(applicationEvaluators).values(
+        parsed.data.evaluatorUserIds.map((uid) => ({
+          applicationId: id,
+          evaluatorUserId: uid,
+          assignedBy: req.dbUser!.id,
+          status: 'assigned',
+        })),
+      );
+      const nextStatus =
+        ['draft', 'submitted', 'verification'].includes(appRow.status) ? 'evaluator_assigned' : appRow.status;
+      await tx
+        .update(startupApplications)
+        .set({
+          assignedEvaluatorId: parsed.data.evaluatorUserIds[0],
+          status: nextStatus,
+          updatedAt: new Date(),
+        })
+        .where(eq(startupApplications.id, id));
+    });
+
+    for (const uid of parsed.data.evaluatorUserIds) {
+      await createNotification({
+        userId: uid,
+        title: 'Application Assigned for Evaluation',
+        message: `You have been assigned startup application ${appRow.applicationCode} to score and review.`,
+        category: 'evaluation',
+      });
+    }
+    await createNotification({
+      userId: appRow.userId,
+      title: 'Evaluators Assigned',
+      message: `Application ${appRow.applicationCode} has been assigned to the AIF Evaluation Panel.`,
+      category: 'evaluation',
+    });
+
+    await logAudit({
+      actorUserId: req.dbUser!.id,
+      actorEmail: req.dbUser!.email,
+      action: 'evaluators_assigned',
+      entityType: 'startup_application',
+      entityId: id,
+      details: { evaluatorUserIds: parsed.data.evaluatorUserIds },
+    });
+
+    res.json({ ok: true, evaluatorUserIds: parsed.data.evaluatorUserIds });
+  } catch (error) {
+    handleDbError(res, 'Failed to assign evaluators', error);
+  }
+});
+
+// Admin confirms or updates Mentor assignment on an Incubator application
+app.patch('/api/startup-applications/:id/mentor', requireAuth, requireRoles(...ADMIN_ROLES), async (req: AuthRequest, res) => {
+  try {
+    const id = parseId(req.params.id);
+    const mentorId = req.body?.mentorId === null ? null : Number(req.body?.mentorId);
+    if (!id || (mentorId !== null && (!Number.isInteger(mentorId) || mentorId <= 0))) {
+      res.status(400).json({ error: 'Invalid application or mentor ID.' });
+      return;
+    }
+    const [updated] = await db
+      .update(startupApplications)
+      .set({ assignedMentorId: mentorId, updatedAt: new Date() })
+      .where(eq(startupApplications.id, id))
+      .returning();
+    if (!updated) {
+      res.status(404).json({ error: 'Application not found.' });
+      return;
+    }
+    if (mentorId) {
+      const [mentor] = await db.select().from(mentors).where(eq(mentors.id, mentorId)).limit(1);
+      if (mentor?.userId) {
+        await createNotification({
+          userId: mentor.userId,
+          title: 'New Incubator Applicant Assigned',
+          message: `You have been assigned to mentor application ${updated.applicationCode}.`,
+          category: 'mentor',
+        });
+      }
+    }
+    await logAudit({
+      actorUserId: req.dbUser!.id,
+      actorEmail: req.dbUser!.email,
+      action: 'application_mentor_assigned',
+      entityType: 'startup_application',
+      entityId: id,
+      details: { mentorId },
+    });
+    res.json({ application: updated });
+  } catch (error) {
+    handleDbError(res, 'Failed to assign mentor', error);
+  }
+});
+
+// Admin releases or hides evaluator marks & comments from Incubator applicant
+app.patch('/api/startup-applications/:id/release-scores', requireAuth, requireRoles(...ADMIN_ROLES), async (req: AuthRequest, res) => {
+  try {
+    const id = parseId(req.params.id);
+    const released = Boolean(req.body?.released);
+    if (!id) {
+      res.status(400).json({ error: 'Invalid application ID.' });
+      return;
+    }
+    const [updated] = await db
+      .update(startupApplications)
+      .set({ scoresReleased: released, updatedAt: new Date() })
+      .where(eq(startupApplications.id, id))
+      .returning();
+    if (!updated) {
+      res.status(404).json({ error: 'Application not found.' });
+      return;
+    }
+    if (released) {
+      await createNotification({
+        userId: updated.userId,
+        title: 'Evaluation Scores Released',
+        message: `Your evaluation marks and comments for ${updated.applicationCode} are now available in your dashboard.`,
+        category: 'evaluation',
+      });
+    }
+    await logAudit({
+      actorUserId: req.dbUser!.id,
+      actorEmail: req.dbUser!.email,
+      action: released ? 'scores_released' : 'scores_hidden',
+      entityType: 'startup_application',
+      entityId: id,
+    });
+    res.json({ application: updated });
+  } catch (error) {
+    handleDbError(res, 'Failed to update score visibility', error);
+  }
+});
+
 app.patch('/api/startup-applications/:id/stage', requireAuth, requireRoles(...ADMIN_ROLES), async (req: AuthRequest, res) => {
   try {
     const id = parseId(req.params.id);
     const schema = z.object({
       status: z.enum([
+        'draft',
+        'submitted',
         'verification',
+        'evaluator_assigned',
+        'evaluation_in_progress',
+        'evaluation_completed',
+        'admin_review',
         'screening',
         'committee_evaluation',
         'presentation',
@@ -1325,6 +2438,7 @@ app.patch('/api/startup-applications/:id/stage', requireAuth, requireRoles(...AD
         'agreement_signed',
         'approved',
         'approved_conditions',
+        'onboarded',
         'deferred',
         'rejected',
         'info_required',
@@ -1405,28 +2519,42 @@ app.patch('/api/startup-applications/:id/stage', requireAuth, requireRoles(...AD
   }
 });
 
-// Evaluations
-app.get('/api/evaluations', requireAuth, requireRoles(...COMMITTEE_ROLES), async (_req, res) => {
+// Evaluations (multiple separate assessments per application, draft + lock enforcement)
+app.get('/api/evaluations', requireAuth, requireRoles(...COMMITTEE_ROLES), async (req: AuthRequest, res) => {
   try {
-    const rows = await db
+    const admin = isAdmin(req);
+    const baseQuery = db
       .select({
         id: evaluations.id,
         applicationId: evaluations.applicationId,
         applicationCode: startupApplications.applicationCode,
+        evaluatorUserId: evaluations.evaluatorUserId,
         evaluatorName: evaluations.evaluatorName,
         innovationScore: evaluations.innovationScore,
         marketScore: evaluations.marketScore,
         teamScore: evaluations.teamScore,
         feasibilityScore: evaluations.feasibilityScore,
+        totalScore: evaluations.totalScore,
+        maxScore: evaluations.maxScore,
+        criteriaScores: evaluations.criteriaScores,
+        strengths: evaluations.strengths,
+        concerns: evaluations.concerns,
+        conditions: evaluations.conditions,
+        status: evaluations.status,
+        isLocked: evaluations.isLocked,
         conflictOfInterest: evaluations.conflictOfInterest,
         comments: evaluations.comments,
         recommendation: evaluations.recommendation,
         presentationDate: evaluations.presentationDate,
         createdAt: evaluations.createdAt,
+        updatedAt: evaluations.updatedAt,
       })
       .from(evaluations)
-      .innerJoin(startupApplications, eq(evaluations.applicationId, startupApplications.id))
-      .orderBy(desc(evaluations.createdAt));
+      .innerJoin(startupApplications, eq(evaluations.applicationId, startupApplications.id));
+
+    const rows = admin
+      ? await baseQuery.orderBy(desc(evaluations.updatedAt))
+      : await baseQuery.where(eq(evaluations.evaluatorUserId, req.dbUser!.id)).orderBy(desc(evaluations.updatedAt));
     res.json({ evaluations: rows });
   } catch (error) {
     handleDbError(res, 'Failed to load evaluations', error);
@@ -1437,12 +2565,22 @@ app.post('/api/evaluations', requireAuth, requireRoles(...COMMITTEE_ROLES), asyn
   try {
     const schema = z.object({
       applicationId: z.number().int().positive(),
-      innovationScore: z.number().int().min(0).max(25),
-      marketScore: z.number().int().min(0).max(25),
-      teamScore: z.number().int().min(0).max(25),
-      feasibilityScore: z.number().int().min(0).max(25),
+      innovationScore: z.number().int().min(0).max(100).default(0),
+      marketScore: z.number().int().min(0).max(100).default(0),
+      teamScore: z.number().int().min(0).max(100).default(0),
+      feasibilityScore: z.number().int().min(0).max(100).default(0),
+      totalScore: z.number().int().min(0).max(500).optional(),
+      maxScore: z.number().int().min(10).max(500).optional().default(100),
+      criteriaScores: z
+        .record(z.string(), z.object({ score: z.number(), max: z.number(), remarks: z.string().optional() }))
+        .optional()
+        .default({}),
+      strengths: z.string().max(1500).optional().default(''),
+      concerns: z.string().max(1500).optional().default(''),
+      conditions: z.string().max(1500).optional().default(''),
+      status: z.enum(['draft', 'submitted']).optional().default('submitted'),
       conflictOfInterest: z.boolean().default(false),
-      comments: z.string().max(1500).default(''),
+      comments: z.string().max(2500).default(''),
       recommendation: z.enum([
         'approved',
         'approved_conditions',
@@ -1457,27 +2595,171 @@ app.post('/api/evaluations', requireAuth, requireRoles(...COMMITTEE_ROLES), asyn
       res.status(400).json({ error: 'Invalid evaluation fields.' });
       return;
     }
-    const [created] = await db
-      .insert(evaluations)
-      .values({
-        ...parsed.data,
-        evaluatorUserId: req.dbUser!.id,
-        evaluatorName: req.dbUser!.fullName,
-      })
-      .returning();
+
+    // Verify evaluator is assigned to this application (unless Admin)
+    if (!isAdmin(req)) {
+      const [assignedLink] = await db
+        .select()
+        .from(applicationEvaluators)
+        .where(
+          and(
+            eq(applicationEvaluators.applicationId, parsed.data.applicationId),
+            eq(applicationEvaluators.evaluatorUserId, req.dbUser!.id),
+          ),
+        )
+        .limit(1);
+      const [legacyApp] = await db
+        .select({ assignedEvaluatorId: startupApplications.assignedEvaluatorId })
+        .from(startupApplications)
+        .where(eq(startupApplications.id, parsed.data.applicationId))
+        .limit(1);
+      if (!assignedLink && legacyApp?.assignedEvaluatorId !== req.dbUser!.id) {
+        res.status(403).json({ error: 'You can only evaluate applications assigned to you.' });
+        return;
+      }
+    }
+
+    // Check existing assessment for this evaluator & application
+    const [existingEval] = await db
+      .select()
+      .from(evaluations)
+      .where(
+        and(
+          eq(evaluations.applicationId, parsed.data.applicationId),
+          eq(evaluations.evaluatorUserId, req.dbUser!.id),
+        ),
+      )
+      .limit(1);
+
+    if (existingEval && existingEval.isLocked && !isAdmin(req)) {
+      res.status(403).json({
+        error: 'This evaluation has already been submitted and locked. Ask Admin to unlock it for permitted corrections.',
+      });
+      return;
+    }
+
+    const computedTotal =
+      parsed.data.totalScore ??
+      parsed.data.innovationScore + parsed.data.marketScore + parsed.data.teamScore + parsed.data.feasibilityScore;
+    const lockNow = parsed.data.status === 'submitted';
+
+    let saved;
+    if (existingEval) {
+      const [updated] = await db
+        .update(evaluations)
+        .set({
+          ...parsed.data,
+          totalScore: computedTotal,
+          isLocked: lockNow,
+          updatedAt: new Date(),
+        })
+        .where(eq(evaluations.id, existingEval.id))
+        .returning();
+      saved = updated;
+    } else {
+      const [created] = await db
+        .insert(evaluations)
+        .values({
+          ...parsed.data,
+          totalScore: computedTotal,
+          isLocked: lockNow,
+          evaluatorUserId: req.dbUser!.id,
+          evaluatorName: req.dbUser!.fullName,
+        })
+        .returning();
+      saved = created;
+    }
+
+    // Update assignment junction status
+    await db
+      .update(applicationEvaluators)
+      .set({ status: parsed.data.status === 'submitted' ? 'completed' : 'in_progress' })
+      .where(
+        and(
+          eq(applicationEvaluators.applicationId, parsed.data.applicationId),
+          eq(applicationEvaluators.evaluatorUserId, req.dbUser!.id),
+        ),
+      );
+
+    // Advance application stage cleanly based on assigned evaluators' progress
+    const [appRow] = await db
+      .select()
+      .from(startupApplications)
+      .where(eq(startupApplications.id, parsed.data.applicationId))
+      .limit(1);
+
+    if (appRow && ['draft', 'submitted', 'verification', 'evaluator_assigned', 'evaluation_in_progress'].includes(appRow.status)) {
+      const allAssigned = await db
+        .select()
+        .from(applicationEvaluators)
+        .where(eq(applicationEvaluators.applicationId, parsed.data.applicationId));
+      const allSubmitted =
+        allAssigned.length > 0 && allAssigned.every((a) => a.status === 'completed');
+      const nextStatus = allSubmitted ? 'evaluation_completed' : 'evaluation_in_progress';
+      await db
+        .update(startupApplications)
+        .set({ status: nextStatus, updatedAt: new Date() })
+        .where(eq(startupApplications.id, parsed.data.applicationId));
+    }
+
+    if (parsed.data.status === 'submitted') {
+      await createNotification({
+        targetRole: 'admin',
+        title: 'Evaluation Submitted',
+        message: `${req.dbUser!.fullName} submitted an evaluation (${computedTotal}/${parsed.data.maxScore}) for ${appRow?.applicationCode || `#${parsed.data.applicationId}`}.`,
+        category: 'evaluation',
+      });
+    }
 
     await logAudit({
       actorUserId: req.dbUser!.id,
       actorEmail: req.dbUser!.email,
-      action: 'evaluation_submitted',
+      action: existingEval ? 'evaluation_updated' : parsed.data.status === 'submitted' ? 'evaluation_submitted' : 'evaluation_draft_saved',
       entityType: 'evaluation',
-      entityId: created.id,
-      details: { applicationId: parsed.data.applicationId, recommendation: parsed.data.recommendation },
+      entityId: saved.id,
+      details: {
+        applicationId: parsed.data.applicationId,
+        status: parsed.data.status,
+        totalScore: computedTotal,
+        recommendation: parsed.data.recommendation,
+      },
     });
 
-    res.status(201).json({ evaluation: created });
+    res.status(existingEval ? 200 : 201).json({ evaluation: saved });
   } catch (error) {
     handleDbError(res, 'Failed to record evaluation', error);
+  }
+});
+
+// Admin can unlock a submitted evaluation for permitted corrections (audited)
+app.patch('/api/evaluations/:id/unlock', requireAuth, requireRoles(...ADMIN_ROLES), async (req: AuthRequest, res) => {
+  try {
+    const id = parseId(req.params.id);
+    const reason = String(req.body?.reason || '').trim();
+    if (!id) {
+      res.status(400).json({ error: 'Invalid evaluation ID.' });
+      return;
+    }
+    const [updated] = await db
+      .update(evaluations)
+      .set({ isLocked: false, status: 'draft', updatedAt: new Date() })
+      .where(eq(evaluations.id, id))
+      .returning();
+    if (!updated) {
+      res.status(404).json({ error: 'Evaluation not found.' });
+      return;
+    }
+    await logAudit({
+      actorUserId: req.dbUser!.id,
+      actorEmail: req.dbUser!.email,
+      action: 'evaluation_unlocked_by_admin',
+      entityType: 'evaluation',
+      entityId: id,
+      details: { reason: reason || 'Permitted correction' },
+    });
+    res.json({ evaluation: updated });
+  } catch (error) {
+    handleDbError(res, 'Failed to unlock evaluation', error);
   }
 });
 
@@ -1907,10 +3189,329 @@ app.get('/api/mentors', requireAuth, async (_req, res) => {
   }
 });
 
+app.patch('/api/mentors/:id', requireAuth, requireRoles(...ADMIN_ROLES), async (req: AuthRequest, res) => {
+  try {
+    const id = parseId(req.params.id);
+    if (!id) {
+      res.status(400).json({ error: 'Invalid mentor ID.' });
+      return;
+    }
+    const update: Partial<typeof mentors.$inferInsert> = {};
+    if (typeof req.body?.name === 'string' && req.body.name.trim()) update.name = req.body.name.trim();
+    if (typeof req.body?.email === 'string') update.email = req.body.email.trim().toLowerCase();
+    if (typeof req.body?.phone === 'string') update.phone = req.body.phone.trim();
+    if (typeof req.body?.organization === 'string') update.organization = req.body.organization.trim();
+    if (typeof req.body?.designation === 'string') update.designation = req.body.designation.trim();
+    if (typeof req.body?.expertise === 'string') update.expertise = req.body.expertise.trim();
+    if (typeof req.body?.specialization === 'string') update.specialization = req.body.specialization.trim();
+    if (typeof req.body?.availability === 'string') update.availability = req.body.availability.trim();
+    if (typeof req.body?.bio === 'string') update.bio = req.body.bio.trim();
+    if (typeof req.body?.experienceYears === 'number') update.experienceYears = req.body.experienceYears;
+    if (typeof req.body?.isActive === 'boolean') update.isActive = req.body.isActive;
+    if (typeof req.body?.isPublic === 'boolean') update.isPublic = req.body.isPublic;
+
+    const [updated] = await db.update(mentors).set(update).where(eq(mentors.id, id)).returning();
+    if (!updated) {
+      res.status(404).json({ error: 'Mentor not found.' });
+      return;
+    }
+    await logAudit({
+      actorUserId: req.dbUser!.id,
+      actorEmail: req.dbUser!.email,
+      action: 'mentor_updated',
+      entityType: 'mentor',
+      entityId: id,
+    });
+    res.json({ mentor: updated });
+  } catch (error) {
+    handleDbError(res, 'Failed to update mentor', error);
+  }
+});
+
+// Scoped Mentor Dashboard workspace
+app.get('/api/mentor/workspace', requireAuth, requireRoles('mentor', ...ADMIN_ROLES), async (req: AuthRequest, res) => {
+  try {
+    const admin = isAdmin(req);
+    const [myMentorRow] = await db
+      .select()
+      .from(mentors)
+      .where(or(eq(mentors.userId, req.dbUser!.id), eq(mentors.email, req.dbUser!.email)))
+      .limit(1);
+
+    if (!myMentorRow && !admin) {
+      res.json({
+        mentor: null,
+        assignedStartups: [],
+        assignedApplications: [],
+        meetings: [],
+        adminMeetings: [],
+        reports: [],
+        milestones: [],
+      });
+      return;
+    }
+
+    const mentorId = myMentorRow?.id ?? -1;
+    const [assignRows, allStartups, allApps, allUsers, myMeetings, myAdminMeetings, allReports, allMilestones] =
+      await Promise.all([
+        admin
+          ? db.select().from(mentorAssignments)
+          : db.select().from(mentorAssignments).where(eq(mentorAssignments.mentorId, mentorId)),
+        db.select().from(startups),
+        db.select().from(startupApplications).orderBy(desc(startupApplications.updatedAt)),
+        db.select({ id: users.id, fullName: users.fullName, email: users.email, phone: users.phone }).from(users),
+        admin
+          ? db
+              .select({
+                id: mentorMeetings.id,
+                mentorId: mentorMeetings.mentorId,
+                mentorName: mentors.name,
+                startupId: mentorMeetings.startupId,
+                startupName: startups.name,
+                scheduledAt: mentorMeetings.scheduledAt,
+                agenda: mentorMeetings.agenda,
+                status: mentorMeetings.status,
+                minutes: mentorMeetings.minutes,
+                actionItems: mentorMeetings.actionItems,
+                feedback: mentorMeetings.feedback,
+              })
+              .from(mentorMeetings)
+              .innerJoin(mentors, eq(mentorMeetings.mentorId, mentors.id))
+              .innerJoin(startups, eq(mentorMeetings.startupId, startups.id))
+              .orderBy(desc(mentorMeetings.createdAt))
+          : db
+              .select({
+                id: mentorMeetings.id,
+                mentorId: mentorMeetings.mentorId,
+                mentorName: mentors.name,
+                startupId: mentorMeetings.startupId,
+                startupName: startups.name,
+                scheduledAt: mentorMeetings.scheduledAt,
+                agenda: mentorMeetings.agenda,
+                status: mentorMeetings.status,
+                minutes: mentorMeetings.minutes,
+                actionItems: mentorMeetings.actionItems,
+                feedback: mentorMeetings.feedback,
+              })
+              .from(mentorMeetings)
+              .innerJoin(mentors, eq(mentorMeetings.mentorId, mentors.id))
+              .innerJoin(startups, eq(mentorMeetings.startupId, startups.id))
+              .where(eq(mentorMeetings.mentorId, mentorId))
+              .orderBy(desc(mentorMeetings.createdAt)),
+        admin
+          ? db.select().from(meetings).orderBy(desc(meetings.createdAt))
+          : db.select().from(meetings).where(eq(meetings.mentorId, mentorId)).orderBy(desc(meetings.createdAt)),
+        db.select().from(startupReports).orderBy(desc(startupReports.createdAt)),
+        db.select().from(milestones).orderBy(milestones.targetDate),
+      ]);
+
+    const userMap = new Map(allUsers.map((u) => [u.id, u]));
+    const assignedStartupIds = new Set(assignRows.map((a) => a.startupId));
+    const assignedStartups = allStartups.filter((s) => assignedStartupIds.has(s.id));
+    const assignedApps = allApps
+      .filter((a) => admin || a.assignedMentorId === mentorId || a.selectedMentorId === mentorId)
+      .map((a) => ({
+        ...a,
+        applicantName: userMap.get(a.userId)?.fullName || 'Applicant',
+        applicantEmail: userMap.get(a.userId)?.email || '',
+        applicantPhone: userMap.get(a.userId)?.phone || '',
+      }));
+
+    res.json({
+      mentor: myMentorRow || null,
+      assignedStartups,
+      assignedApplications: assignedApps,
+      meetings: myMeetings,
+      adminMeetings: myAdminMeetings,
+      reports: allReports.filter((r) => assignedStartupIds.has(r.startupId)),
+      milestones: allMilestones.filter((m) => assignedStartupIds.has(m.startupId)),
+    });
+  } catch (error) {
+    handleDbError(res, 'Failed to load mentor workspace', error);
+  }
+});
+
+// Centralized Admin Meeting Management
+app.get('/api/meetings', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    const admin = isAdmin(req);
+    const evaluator = isEvaluator(req);
+    const mentorRole = isMentorUser(req);
+    const [allMeetings, allUsers, allMentors, allApps, allStartups] = await Promise.all([
+      db.select().from(meetings).orderBy(desc(meetings.createdAt)),
+      db.select({ id: users.id, fullName: users.fullName }).from(users),
+      db.select({ id: mentors.id, name: mentors.name, userId: mentors.userId }).from(mentors),
+      db.select({ id: startupApplications.id, applicationCode: startupApplications.applicationCode }).from(startupApplications),
+      db.select({ id: startups.id, name: startups.name }).from(startups),
+    ]);
+    const userMap = new Map(allUsers.map((u) => [u.id, u.fullName]));
+    const mentorMap = new Map(allMentors.map((m) => [m.id, m.name]));
+    const appMap = new Map(allApps.map((a) => [a.id, a.applicationCode]));
+    const startupMap = new Map(allStartups.map((s) => [s.id, s.name]));
+    const myMentorId = allMentors.find((m) => m.userId === req.dbUser!.id)?.id;
+
+    const visible = admin
+      ? allMeetings
+      : allMeetings.filter(
+          (m) =>
+            m.applicantUserId === req.dbUser!.id ||
+            (evaluator && m.evaluatorUserId === req.dbUser!.id) ||
+            (mentorRole && myMentorId && m.mentorId === myMentorId),
+        );
+
+    res.json({
+      meetings: visible.map((m) => ({
+        ...m,
+        applicantName: m.applicantUserId ? userMap.get(m.applicantUserId) || '' : '',
+        evaluatorName: m.evaluatorUserId ? userMap.get(m.evaluatorUserId) || '' : '',
+        mentorName: m.mentorId ? mentorMap.get(m.mentorId) || '' : '',
+        applicationCode: m.applicationId ? appMap.get(m.applicationId) || '' : '',
+        startupName: m.startupId ? startupMap.get(m.startupId) || '' : '',
+      })),
+    });
+  } catch (error) {
+    handleDbError(res, 'Failed to load meetings', error);
+  }
+});
+
+app.post('/api/meetings', requireAuth, requireRoles(...ADMIN_ROLES), async (req: AuthRequest, res) => {
+  try {
+    const schema = z.object({
+      title: z.string().trim().min(2).max(160),
+      meetingType: z.enum(['evaluation', 'interview', 'mentoring', 'onboarding', 'general']).default('interview'),
+      applicationId: z.number().int().positive().nullable().optional(),
+      startupId: z.number().int().positive().nullable().optional(),
+      applicantUserId: z.number().int().positive().nullable().optional(),
+      evaluatorUserId: z.number().int().positive().nullable().optional(),
+      mentorId: z.number().int().positive().nullable().optional(),
+      scheduledAt: z.string().trim().min(4).max(80),
+      venue: z.string().trim().max(160).optional().default('AIF Conference Room'),
+      onlineLink: optionalSafeUrl.default(''),
+      agenda: z.string().trim().min(3).max(1000),
+      notes: z.string().max(1500).optional().default(''),
+    });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid meeting details.' });
+      return;
+    }
+    const [created] = await db
+      .insert(meetings)
+      .values({ ...parsed.data, status: 'scheduled', createdBy: req.dbUser!.id })
+      .returning();
+
+    if (parsed.data.applicationId) {
+      const [appRow] = await db
+        .update(startupApplications)
+        .set({
+          meetingScheduledAt: parsed.data.scheduledAt,
+          meetingNotes: parsed.data.agenda,
+          status: 'presentation',
+          updatedAt: new Date(),
+        })
+        .where(eq(startupApplications.id, parsed.data.applicationId))
+        .returning();
+      if (appRow) {
+        await createNotification({
+          userId: appRow.userId,
+          title: 'Meeting Scheduled',
+          message: `${parsed.data.title} scheduled for ${parsed.data.scheduledAt} at ${parsed.data.venue || 'Online'}.`,
+          category: 'meeting',
+        });
+      }
+    } else if (parsed.data.applicantUserId) {
+      await createNotification({
+        userId: parsed.data.applicantUserId,
+        title: 'Meeting Scheduled',
+        message: `${parsed.data.title} scheduled for ${parsed.data.scheduledAt}.`,
+        category: 'meeting',
+      });
+    }
+    if (parsed.data.evaluatorUserId) {
+      await createNotification({
+        userId: parsed.data.evaluatorUserId,
+        title: 'Evaluation Meeting Assigned',
+        message: `${parsed.data.title} scheduled for ${parsed.data.scheduledAt}.`,
+        category: 'meeting',
+      });
+    }
+    if (parsed.data.mentorId) {
+      const [mentor] = await db.select().from(mentors).where(eq(mentors.id, parsed.data.mentorId)).limit(1);
+      if (mentor?.userId) {
+        await createNotification({
+          userId: mentor.userId,
+          title: 'Mentoring Meeting Scheduled',
+          message: `${parsed.data.title} scheduled for ${parsed.data.scheduledAt}.`,
+          category: 'meeting',
+        });
+      }
+    }
+
+    await logAudit({
+      actorUserId: req.dbUser!.id,
+      actorEmail: req.dbUser!.email,
+      action: 'meeting_scheduled',
+      entityType: 'meeting',
+      entityId: created.id,
+      details: { title: parsed.data.title, scheduledAt: parsed.data.scheduledAt },
+    });
+
+    res.status(201).json({ meeting: created });
+  } catch (error) {
+    handleDbError(res, 'Failed to schedule meeting', error);
+  }
+});
+
+app.patch('/api/meetings/:id', requireAuth, requireRoles(...ADMIN_ROLES), async (req: AuthRequest, res) => {
+  try {
+    const id = parseId(req.params.id);
+    if (!id) {
+      res.status(400).json({ error: 'Invalid meeting ID.' });
+      return;
+    }
+    const update: Partial<typeof meetings.$inferInsert> = { updatedAt: new Date() };
+    if (typeof req.body?.scheduledAt === 'string') update.scheduledAt = req.body.scheduledAt;
+    if (typeof req.body?.venue === 'string') update.venue = req.body.venue;
+    if (typeof req.body?.onlineLink === 'string') update.onlineLink = req.body.onlineLink;
+    if (typeof req.body?.agenda === 'string') update.agenda = req.body.agenda;
+    if (typeof req.body?.notes === 'string') update.notes = req.body.notes;
+    if (typeof req.body?.outcomes === 'string') update.outcomes = req.body.outcomes;
+    if (['scheduled', 'rescheduled', 'completed', 'cancelled'].includes(req.body?.status)) {
+      update.status = req.body.status;
+    }
+    const [updated] = await db.update(meetings).set(update).where(eq(meetings.id, id)).returning();
+    if (!updated) {
+      res.status(404).json({ error: 'Meeting not found.' });
+      return;
+    }
+    if (updated.applicantUserId) {
+      await createNotification({
+        userId: updated.applicantUserId,
+        title: 'Meeting Updated',
+        message: `${updated.title} is now ${updated.status} (${updated.scheduledAt}).`,
+        category: 'meeting',
+      });
+    }
+    await logAudit({
+      actorUserId: req.dbUser!.id,
+      actorEmail: req.dbUser!.email,
+      action: 'meeting_updated',
+      entityType: 'meeting',
+      entityId: id,
+      details: { status: updated.status },
+    });
+    res.json({ meeting: updated });
+  } catch (error) {
+    handleDbError(res, 'Failed to update meeting', error);
+  }
+});
+
 app.post('/api/mentors', requireAuth, requireRoles(...ADMIN_ROLES), async (req: AuthRequest, res) => {
   try {
     const schema = z.object({
       name: z.string().trim().min(2).max(120),
+      email: z.string().trim().email().max(180).optional().or(z.literal('')).default(''),
+      phone: z.string().trim().max(30).optional().default(''),
       organization: z.string().trim().min(2).max(140),
       designation: z.string().trim().min(2).max(120),
       experienceYears: z.number().int().min(0).max(60).default(5),
@@ -1918,6 +3519,7 @@ app.post('/api/mentors', requireAuth, requireRoles(...ADMIN_ROLES), async (req: 
       specialization: z.string().max(240).default(''),
       availability: z.string().max(120).default('By Appointment'),
       bio: z.string().max(1000).default(''),
+      isActive: z.boolean().optional().default(true),
       isPublic: z.boolean().default(true),
     });
     const parsed = schema.safeParse(req.body);
@@ -2038,20 +3640,51 @@ app.post('/api/mentor-meetings', requireAuth, async (req: AuthRequest, res) => {
   }
 });
 
-app.patch('/api/mentor-meetings/:id', requireAuth, async (req, res) => {
+app.patch('/api/mentor-meetings/:id', requireAuth, async (req: AuthRequest, res) => {
   try {
     const id = parseId(req.params.id);
     if (!id) {
       res.status(400).json({ error: 'Invalid meeting ID.' });
       return;
     }
+    const [existing] = await db.select().from(mentorMeetings).where(eq(mentorMeetings.id, id)).limit(1);
+    if (!existing) {
+      res.status(404).json({ error: 'Meeting not found.' });
+      return;
+    }
+    if (!isAdmin(req)) {
+      const [myMentor] = await db
+        .select({ id: mentors.id })
+        .from(mentors)
+        .where(or(eq(mentors.userId, req.dbUser!.id), eq(mentors.email, req.dbUser!.email)))
+        .limit(1);
+      const [myStartup] = await db
+        .select({ id: startups.id })
+        .from(startups)
+        .where(and(eq(startups.id, existing.startupId), eq(startups.founderUserId, req.dbUser!.id)))
+        .limit(1);
+      if (myMentor?.id !== existing.mentorId && !myStartup && existing.requestedBy !== req.dbUser!.id) {
+        res.status(403).json({ error: 'You are not authorized to update this mentoring session.' });
+        return;
+      }
+    }
     const update: Partial<typeof mentorMeetings.$inferInsert> = {};
-    if (typeof req.body?.status === 'string') update.status = req.body.status;
+    if (typeof req.body?.status === 'string' && ['requested', 'accepted', 'rejected', 'rescheduled', 'completed'].includes(req.body.status)) {
+      update.status = req.body.status;
+    }
     if (typeof req.body?.minutes === 'string') update.minutes = req.body.minutes;
     if (typeof req.body?.actionItems === 'string') update.actionItems = req.body.actionItems;
     if (typeof req.body?.feedback === 'string') update.feedback = req.body.feedback;
     if (typeof req.body?.scheduledAt === 'string') update.scheduledAt = req.body.scheduledAt;
     const [updated] = await db.update(mentorMeetings).set(update).where(eq(mentorMeetings.id, id)).returning();
+    await logAudit({
+      actorUserId: req.dbUser!.id,
+      actorEmail: req.dbUser!.email,
+      action: 'mentor_meeting_updated',
+      entityType: 'mentor_meeting',
+      entityId: id,
+      details: { status: updated.status },
+    });
     res.json({ meeting: updated });
   } catch (error) {
     handleDbError(res, 'Failed to update meeting', error);
@@ -2061,20 +3694,108 @@ app.patch('/api/mentor-meetings/:id', requireAuth, async (req, res) => {
 // -------------------- Campus QR Entry / Exit & Attendance --------------------
 app.get('/api/security/lookup', requireAuth, requireRoles(...SECURITY_ROLES), async (req, res) => {
   try {
-    const q = String(req.query['q'] || '').trim();
-    if (!q) {
-      res.status(400).json({ error: 'Enter a QR token, register number, phone, or email.' });
+    const raw = String(req.query['q'] || '').trim();
+    if (!raw) {
+      res.status(400).json({
+        validationStatus: 'invalid_qr',
+        error: 'Enter a QR token, register number, phone, name, or email.',
+      });
       return;
     }
-    // Check user by QR token, reg number, employee ID, phone, email
+
+    // Extract token if QR contains a full URL (e.g. https://.../?visitor_pass=VIS-XXX or ?visitor_qr=TOKEN)
+    let q = raw;
+    let isCommonQrUrl = false;
+    if (raw.startsWith('http://') || raw.startsWith('https://')) {
+      try {
+        const parsedUrl = new URL(raw);
+        if (parsedUrl.searchParams.has('visitor_qr')) {
+          isCommonQrUrl = true;
+          q = parsedUrl.searchParams.get('visitor_qr') || raw;
+        } else {
+          q =
+            parsedUrl.searchParams.get('visitor_pass') ||
+            parsedUrl.searchParams.get('pass') ||
+            parsedUrl.searchParams.get('token') ||
+            parsedUrl.searchParams.get('q') ||
+            parsedUrl.pathname.split('/').filter(Boolean).pop() ||
+            raw;
+        }
+      } catch {
+        // Keep raw value if URL parsing fails
+      }
+    }
+    q = q.trim();
+
+    // Detect if the scanned code is the Common Visitor Registration QR (never grants direct entry)
+    const [commonQr] = await db
+      .select()
+      .from(visitorQrConfig)
+      .where(ilike(visitorQrConfig.qrCodeToken, q))
+      .limit(1);
+    if (commonQr || isCommonQrUrl) {
+      res.status(400).json({
+        validationStatus: 'common_registration_qr',
+        error:
+          'Invalid QR Code for Entry: this is the Common Visitor Registration poster QR. Ask the visitor to register first and scan their individual VIS-... Gate Pass QR.',
+      });
+      return;
+    }
+
+    // 1. Check exact/case-insensitive visitor pass FIRST when prefix starts with VIS-
+    const looksLikeVisitorPass = /^vis[-_]/i.test(q);
+    if (looksLikeVisitorPass) {
+      const [visitorByToken] = await db
+        .select()
+        .from(visitors)
+        .where(ilike(visitors.passToken, q))
+        .limit(1);
+      if (!visitorByToken) {
+        res.status(404).json({
+          validationStatus: 'not_found',
+          error: 'Visitor Not Found: no visitor pass matches this QR token.',
+        });
+        return;
+      }
+      const isExpired = Boolean(
+        visitorByToken.passExpiresAt && new Date(visitorByToken.passExpiresAt).getTime() < Date.now(),
+      );
+      let validationStatus = 'valid';
+      let validationMessage = 'Valid Pass — ready for entry confirmation.';
+      if (isExpired) {
+        validationStatus = 'expired';
+        validationMessage = 'Pass Expired — entry is blocked.';
+      } else if (visitorByToken.status === 'checked_in') {
+        validationStatus = 'already_checked_in';
+        validationMessage = 'Already Checked In — ready for exit confirmation.';
+      } else if (visitorByToken.status === 'checked_out') {
+        validationStatus = 'already_checked_out';
+        validationMessage = 'Pass Already Used — visit completed and exit recorded.';
+      } else if (visitorByToken.status === 'pending') {
+        validationStatus = 'pending_approval';
+        validationMessage = 'Valid Pass — awaiting approval before check-in.';
+      } else if (visitorByToken.status === 'rejected' || visitorByToken.status === 'revoked') {
+        validationStatus = visitorByToken.status;
+        validationMessage = `Pass ${visitorByToken.status} — entry denied.`;
+      }
+      res.json({
+        type: 'visitor',
+        validationStatus,
+        validationMessage,
+        visitor: visitorByToken,
+      });
+      return;
+    }
+
+    // 2. Check registered member by QR token, reg number, employee ID, phone, email, or name
     const [userRow] = await db
       .select()
       .from(users)
       .where(
         or(
-          eq(users.qrToken, q),
-          eq(users.registerNumber, q),
-          eq(users.employeeId, q),
+          ilike(users.qrToken, q),
+          ilike(users.registerNumber, q),
+          ilike(users.employeeId, q),
           eq(users.phone, q),
           ilike(users.email, q),
           ilike(users.fullName, `%${q}%`),
@@ -2090,6 +3811,10 @@ app.get('/api/security/lookup', requireAuth, requireRoles(...SECURITY_ROLES), as
         .limit(1);
       res.json({
         type: 'member',
+        validationStatus: openLog ? 'already_checked_in' : 'valid',
+        validationMessage: openLog
+          ? 'Already Checked In — ready for exit.'
+          : 'Valid Member Pass — ready for entry.',
         person: {
           id: userRow.id,
           fullName: userRow.fullName,
@@ -2108,19 +3833,53 @@ app.get('/api/security/lookup', requireAuth, requireRoles(...SECURITY_ROLES), as
       return;
     }
 
-    // Check visitor pass
+    // 3. Fallback: search visitor by token, phone, email, or name
     const [visitorRow] = await db
       .select()
       .from(visitors)
-      .where(or(eq(visitors.passToken, q), eq(visitors.phone, q)))
+      .where(
+        or(
+          ilike(visitors.passToken, q),
+          eq(visitors.phone, q),
+          ilike(visitors.email, q),
+          ilike(visitors.name, `%${q}%`),
+        ),
+      )
+      .orderBy(desc(visitors.createdAt))
       .limit(1);
 
     if (visitorRow) {
-      res.json({ type: 'visitor', visitor: visitorRow });
+      const isExpired = Boolean(
+        visitorRow.passExpiresAt && new Date(visitorRow.passExpiresAt).getTime() < Date.now(),
+      );
+      let validationStatus = 'valid';
+      let validationMessage = 'Valid Pass — ready for entry confirmation.';
+      if (isExpired) {
+        validationStatus = 'expired';
+        validationMessage = 'Pass Expired — entry is blocked.';
+      } else if (visitorRow.status === 'checked_in') {
+        validationStatus = 'already_checked_in';
+        validationMessage = 'Already Checked In — ready for exit confirmation.';
+      } else if (visitorRow.status === 'checked_out') {
+        validationStatus = 'already_checked_out';
+        validationMessage = 'Pass Already Used — visit completed and exit recorded.';
+      } else if (visitorRow.status === 'pending') {
+        validationStatus = 'pending_approval';
+        validationMessage = 'Valid Pass — awaiting approval before check-in.';
+      }
+      res.json({
+        type: 'visitor',
+        validationStatus,
+        validationMessage,
+        visitor: visitorRow,
+      });
       return;
     }
 
-    res.status(404).json({ error: 'No matching member or visitor pass found.' });
+    res.status(404).json({
+      validationStatus: 'not_found',
+      error: 'Visitor Not Found: no matching member or visitor pass was found.',
+    });
   } catch (error) {
     handleDbError(res, 'Lookup failed', error);
   }
@@ -2393,6 +4152,94 @@ app.post('/api/attendance', requireAuth, requireRoles(...ADMIN_ROLES), async (re
   }
 });
 
+// -------------------- Admin Common Visitor Registration QR --------------------
+app.get('/api/admin/visitor-qr', requireAuth, requireRoles(...ADMIN_ROLES), async (req: AuthRequest, res) => {
+  try {
+    let [config] = await db.select().from(visitorQrConfig).orderBy(desc(visitorQrConfig.id)).limit(1);
+    if (!config) {
+      const [created] = await db
+        .insert(visitorQrConfig)
+        .values({
+          qrCodeToken: generateQrToken('AIF-VREG'),
+          label: 'AIF Main Entrance Visitor Registration',
+          isActive: true,
+          createdBy: req.dbUser!.id,
+        })
+        .returning();
+      config = created;
+    }
+    res.json({ config });
+  } catch (error) {
+    handleDbError(res, 'Failed to load common visitor QR', error);
+  }
+});
+
+app.patch('/api/admin/visitor-qr', requireAuth, requireRoles(...ADMIN_ROLES), async (req: AuthRequest, res) => {
+  try {
+    const [existing] = await db.select().from(visitorQrConfig).orderBy(desc(visitorQrConfig.id)).limit(1);
+    if (!existing) {
+      res.status(404).json({ error: 'Visitor QR not initialized.' });
+      return;
+    }
+    const update: Partial<typeof visitorQrConfig.$inferInsert> = { updatedAt: new Date() };
+    if (typeof req.body?.isActive === 'boolean') update.isActive = req.body.isActive;
+    if (typeof req.body?.label === 'string' && req.body.label.trim()) update.label = req.body.label.trim();
+    const [updated] = await db
+      .update(visitorQrConfig)
+      .set(update)
+      .where(eq(visitorQrConfig.id, existing.id))
+      .returning();
+    await logAudit({
+      actorUserId: req.dbUser!.id,
+      actorEmail: req.dbUser!.email,
+      action: updated.isActive ? 'common_visitor_qr_activated' : 'common_visitor_qr_deactivated',
+      entityType: 'visitor_qr_config',
+      entityId: updated.id,
+    });
+    res.json({ config: updated });
+  } catch (error) {
+    handleDbError(res, 'Failed to update common visitor QR', error);
+  }
+});
+
+app.post('/api/admin/visitor-qr/regenerate', requireAuth, requireRoles(...ADMIN_ROLES), async (req: AuthRequest, res) => {
+  try {
+    const newToken = generateQrToken('AIF-VREG');
+    const [existing] = await db.select().from(visitorQrConfig).orderBy(desc(visitorQrConfig.id)).limit(1);
+    let config;
+    if (existing) {
+      const [updated] = await db
+        .update(visitorQrConfig)
+        .set({ qrCodeToken: newToken, isActive: true, updatedAt: new Date() })
+        .where(eq(visitorQrConfig.id, existing.id))
+        .returning();
+      config = updated;
+    } else {
+      const [created] = await db
+        .insert(visitorQrConfig)
+        .values({
+          qrCodeToken: newToken,
+          label: 'AIF Main Entrance Visitor Registration',
+          isActive: true,
+          createdBy: req.dbUser!.id,
+        })
+        .returning();
+      config = created;
+    }
+    await logAudit({
+      actorUserId: req.dbUser!.id,
+      actorEmail: req.dbUser!.email,
+      action: 'common_visitor_qr_regenerated',
+      entityType: 'visitor_qr_config',
+      entityId: config.id,
+      details: { qrCodeToken: newToken },
+    });
+    res.json({ config });
+  } catch (error) {
+    handleDbError(res, 'Failed to regenerate visitor QR', error);
+  }
+});
+
 // -------------------- Visitors --------------------
 app.get('/api/visitors', requireAuth, requireRoles(...SECURITY_ROLES), async (_req, res) => {
   try {
@@ -2493,8 +4340,17 @@ app.patch('/api/visitors/:id/status', requireAuth, requireRoles(...SECURITY_ROLE
     }
 
     const update: Partial<typeof visitors.$inferInsert> = { status };
-    if (status === 'checked_in') update.checkInAt = new Date();
-    if (status === 'checked_out') update.checkOutAt = new Date();
+    if (status === 'checked_in') {
+      update.checkInAt = new Date();
+      update.entryGate = gate;
+      update.entryConfirmedBy = req.dbUser!.id;
+      update.qrValidatedAt = new Date();
+    }
+    if (status === 'checked_out') {
+      update.checkOutAt = new Date();
+      update.exitGate = gate;
+      update.exitConfirmedBy = req.dbUser!.id;
+    }
     const [updated] = await db.update(visitors).set(update).where(eq(visitors.id, id)).returning();
     if (updated.userId) {
       await createNotification({
@@ -2551,6 +4407,32 @@ app.post('/api/facilities', requireAuth, requireRoles(...ADMIN_ROLES), async (re
     res.status(201).json({ facility: created });
   } catch (error) {
     handleDbError(res, 'Failed to add facility', error);
+  }
+});
+
+app.patch('/api/facilities/:id', requireAuth, requireRoles(...ADMIN_ROLES), async (req: AuthRequest, res) => {
+  try {
+    const id = parseId(req.params.id);
+    if (!id) {
+      res.status(400).json({ error: 'Invalid facility ID.' });
+      return;
+    }
+    const allowed: Partial<typeof facilities.$inferInsert> = {};
+    if (typeof req.body?.name === 'string') allowed.name = req.body.name.trim();
+    if (typeof req.body?.category === 'string') allowed.category = req.body.category.trim();
+    if (typeof req.body?.location === 'string') allowed.location = req.body.location.trim();
+    if (typeof req.body?.description === 'string') allowed.description = req.body.description.trim();
+    if (typeof req.body?.capacity === 'number' && req.body.capacity >= 1) allowed.capacity = req.body.capacity;
+    if (typeof req.body?.isAvailable === 'boolean') allowed.isAvailable = req.body.isAvailable;
+    if (typeof req.body?.isPublic === 'boolean') allowed.isPublic = req.body.isPublic;
+    const [updated] = await db.update(facilities).set(allowed).where(eq(facilities.id, id)).returning();
+    if (!updated) {
+      res.status(404).json({ error: 'Facility not found.' });
+      return;
+    }
+    res.json({ facility: updated });
+  } catch (error) {
+    handleDbError(res, 'Failed to update facility', error);
   }
 });
 
@@ -2845,6 +4727,28 @@ app.patch('/api/events/:id', requireAuth, requireRoles(...ADMIN_ROLES), async (r
     res.json({ event: updated });
   } catch (error) {
     handleDbError(res, 'Failed to update event', error);
+  }
+});
+
+app.delete('/api/events/:id', requireAuth, requireRoles(...ADMIN_ROLES), async (req: AuthRequest, res) => {
+  try {
+    const id = parseId(req.params.id);
+    if (!id) {
+      res.status(400).json({ error: 'Invalid event ID.' });
+      return;
+    }
+    await db.delete(events).where(eq(events.id, id));
+    await logAudit({
+      actorUserId: req.dbUser!.id,
+      actorEmail: req.dbUser!.email,
+      action: 'event_deleted',
+      entityType: 'event',
+      entityId: id,
+      details: {},
+    });
+    res.json({ ok: true });
+  } catch (error) {
+    handleDbError(res, 'Failed to delete event', error);
   }
 });
 
@@ -3919,6 +5823,8 @@ async function startServer(): Promise<void> {
       }
     });
   }
+
+  await ensureEnvBootstrapAdmin();
 
   app.listen(port, '0.0.0.0', () => {
     console.log(`AIF platform server listening on http://0.0.0.0:${port}`);

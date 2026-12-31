@@ -17,8 +17,8 @@ import {
   Users,
 } from 'lucide-react';
 import { authFetch } from '../../lib/firebase.ts';
-import type { ApplicationConfig, UserProfile } from '../../lib/types.ts';
-import { APPLICANT_TYPE_LABELS } from '../../lib/types.ts';
+import type { ApplicationConfig, Mentor, UserProfile } from '../../lib/types.ts';
+import { INCUBATOR_CATEGORIES } from '../../lib/types.ts';
 import {
   buildAnnexure1PrintHtml,
   buildIpWorksheetPrintHtml,
@@ -214,8 +214,20 @@ export function StartupApplicationWizard({
   const [declarationAccepted, setDeclarationAccepted] = useState(false);
   const [logoPreview, setLogoPreview] = useState<string>('');
   const [applicantType, setApplicantType] = useState<
-    'agni_student' | 'other_college_student' | 'existing_company' | 'new_founder' | 'existing_startup'
+    'agni_student' | 'other_college_student' | 'existing_company' | 'new_founder'
   >('agni_student');
+  const [categoryDetails, setCategoryDetails] = useState({
+    registerNumber: currentUser?.registerNumber || '',
+    department: currentUser?.department || '',
+    academicYear: currentUser?.academicYear || '',
+    collegeName: '',
+    linkedinUrl: '',
+    businessStage: 'Ideation',
+    businessModel: '',
+    founderIdRef: '',
+  });
+  const [activeMentors, setActiveMentors] = useState<Mentor[]>([]);
+  const [selectedMentorId, setSelectedMentorId] = useState<string>('');
   const [panNumber, setPanNumber] = useState('');
   const [supportingDocName, setSupportingDocName] = useState('');
   const [appConfig, setAppConfig] = useState<ApplicationConfig>({
@@ -270,13 +282,29 @@ export function StartupApplicationWizard({
       })
       .catch(() => {});
 
+    fetch('/api/public/active-mentors')
+      .then((r) => (r.ok ? r.json() : null))
+      .then((j) => {
+        if (Array.isArray(j?.mentors)) setActiveMentors(j.mentors);
+      })
+      .catch(() => {});
+
     try {
       const saved = localStorage.getItem('aif_startup_app_draft');
       if (saved) {
         const parsed = JSON.parse(saved);
         if (parsed.step1) setStep1(sanitizeRecord(DEFAULT_STEP1, parsed.step1));
-        if (typeof parsed.applicantType === 'string' && parsed.applicantType in APPLICANT_TYPE_LABELS) {
+        if (
+          typeof parsed.applicantType === 'string' &&
+          INCUBATOR_CATEGORIES.some((c) => c.key === parsed.applicantType)
+        ) {
           setApplicantType(parsed.applicantType as typeof applicantType);
+        }
+        if (parsed.categoryDetails && typeof parsed.categoryDetails === 'object') {
+          setCategoryDetails((prev) => ({ ...prev, ...parsed.categoryDetails }));
+        }
+        if (typeof parsed.selectedMentorId === 'string') {
+          setSelectedMentorId(parsed.selectedMentorId);
         }
         if (Array.isArray(parsed.shareholders) && parsed.shareholders.length) {
           setShareholders(
@@ -368,6 +396,8 @@ export function StartupApplicationWizard({
           contributors,
           ipChecklist,
           applicantType,
+          categoryDetails,
+          selectedMentorId,
           customFields,
         }),
       );
@@ -385,6 +415,8 @@ export function StartupApplicationWizard({
     contributors,
     ipChecklist,
     applicantType,
+    categoryDetails,
+    selectedMentorId,
     customFields,
     submittedCode,
   ]);
@@ -496,8 +528,10 @@ export function StartupApplicationWizard({
         status,
         applicantType,
         panNumber,
+        selectedMentorId: selectedMentorId ? Number(selectedMentorId) : null,
         step1Details: {
           ...step1,
+          categoryDetails,
           teamSize: step1.teamSize,
           teamCount: team.length,
           shareholders,
@@ -709,19 +743,196 @@ export function StartupApplicationWizard({
           {step === 1 && (
             <div className="space-y-5">
               <div className="grid sm:grid-cols-2 gap-4">
-                <div className="sm:col-span-2">
-                  <label className="block text-xs font-semibold text-navy-900 mb-1.5">Applicant Category *</label>
-                  <select
-                    value={applicantType}
-                    onChange={(e) => setApplicantType(e.target.value as typeof applicantType)}
-                    className="w-full px-3.5 py-2.5 text-sm border border-hairline rounded-lg bg-surface"
-                  >
-                    {Object.entries(APPLICANT_TYPE_LABELS).map(([k, label]) => (
-                      <option key={k} value={k}>
-                        {label}
-                      </option>
-                    ))}
-                  </select>
+                <div className="sm:col-span-2 space-y-3">
+                  <label className="block text-xs font-semibold text-navy-900">
+                    Incubator Applicant Category *
+                  </label>
+                  <div className="grid sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
+                    {INCUBATOR_CATEGORIES.map((cat) => {
+                      const active = applicantType === cat.key;
+                      return (
+                        <button
+                          key={cat.key}
+                          type="button"
+                          onClick={() => setApplicantType(cat.key)}
+                          className={`text-left p-3 rounded-xl border transition-all cursor-pointer ${
+                            active
+                              ? 'bg-royal-50 border-royal-500 ring-2 ring-royal-500/20'
+                              : 'bg-canvas border-hairline hover:border-navy-900/30'
+                          }`}
+                        >
+                          <p className={`text-xs font-bold ${active ? 'text-navy-900' : 'text-ink'}`}>
+                            {cat.label}
+                          </p>
+                          <p className="text-[11px] text-ink-muted mt-0.5 leading-snug">
+                            {cat.shortDesc}
+                          </p>
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  {/* Dynamic Category-Specific Fields */}
+                  <div className="rounded-xl bg-surface-muted/70 border border-hairline p-4 grid sm:grid-cols-3 gap-3">
+                    {applicantType === 'agni_student' && (
+                      <>
+                        <input
+                          placeholder="ACT Register Number *"
+                          value={categoryDetails.registerNumber}
+                          onChange={(e) =>
+                            setCategoryDetails({ ...categoryDetails, registerNumber: e.target.value })
+                          }
+                          className="px-3 py-2 text-sm bg-surface border border-hairline rounded-lg"
+                        />
+                        <select
+                          aria-label="Department"
+                          value={categoryDetails.department}
+                          onChange={(e) =>
+                            setCategoryDetails({ ...categoryDetails, department: e.target.value })
+                          }
+                          className="px-3 py-2 text-sm bg-surface border border-hairline rounded-lg"
+                        >
+                          <option value="">Select Department</option>
+                          <option value="CSE">CSE</option>
+                          <option value="ECE">ECE</option>
+                          <option value="EEE">EEE</option>
+                          <option value="Mechanical">Mechanical</option>
+                          <option value="Mechatronics">Mechatronics</option>
+                          <option value="IT">IT</option>
+                          <option value="AI & Data Science">AI &amp; Data Science</option>
+                          <option value="Biomedical">Biomedical</option>
+                          <option value="Civil">Civil</option>
+                        </select>
+                        <select
+                          aria-label="Year of Study"
+                          value={categoryDetails.academicYear}
+                          onChange={(e) =>
+                            setCategoryDetails({ ...categoryDetails, academicYear: e.target.value })
+                          }
+                          className="px-3 py-2 text-sm bg-surface border border-hairline rounded-lg"
+                        >
+                          <option value="">Select Year of Study</option>
+                          <option value="1st Year">1st Year</option>
+                          <option value="2nd Year">2nd Year</option>
+                          <option value="3rd Year">3rd Year</option>
+                          <option value="4th Year">4th Year</option>
+                          <option value="PG / Research">PG / Research</option>
+                        </select>
+                      </>
+                    )}
+                    {applicantType === 'other_college_student' && (
+                      <>
+                        <input
+                          placeholder="College / University Name *"
+                          value={categoryDetails.collegeName}
+                          onChange={(e) =>
+                            setCategoryDetails({ ...categoryDetails, collegeName: e.target.value })
+                          }
+                          className="sm:col-span-3 px-3 py-2 text-sm bg-surface border border-hairline rounded-lg"
+                        />
+                        <input
+                          placeholder="Register / Roll Number"
+                          value={categoryDetails.registerNumber}
+                          onChange={(e) =>
+                            setCategoryDetails({ ...categoryDetails, registerNumber: e.target.value })
+                          }
+                          className="px-3 py-2 text-sm bg-surface border border-hairline rounded-lg"
+                        />
+                        <input
+                          placeholder="Department"
+                          value={categoryDetails.department}
+                          onChange={(e) =>
+                            setCategoryDetails({ ...categoryDetails, department: e.target.value })
+                          }
+                          className="px-3 py-2 text-sm bg-surface border border-hairline rounded-lg"
+                        />
+                        <input
+                          placeholder="Year of Study"
+                          value={categoryDetails.academicYear}
+                          onChange={(e) =>
+                            setCategoryDetails({ ...categoryDetails, academicYear: e.target.value })
+                          }
+                          className="px-3 py-2 text-sm bg-surface border border-hairline rounded-lg"
+                        />
+                      </>
+                    )}
+                    {applicantType === 'existing_company' && (
+                      <>
+                        <input
+                          placeholder="Company LinkedIn URL (https://...)"
+                          value={categoryDetails.linkedinUrl}
+                          onChange={(e) =>
+                            setCategoryDetails({ ...categoryDetails, linkedinUrl: e.target.value })
+                          }
+                          className="px-3 py-2 text-sm bg-surface border border-hairline rounded-lg"
+                        />
+                        <select
+                          value={categoryDetails.businessStage}
+                          onChange={(e) =>
+                            setCategoryDetails({ ...categoryDetails, businessStage: e.target.value })
+                          }
+                          className="px-3 py-2 text-sm bg-surface border border-hairline rounded-lg"
+                        >
+                          <option value="MVP">MVP / Prototype</option>
+                          <option value="Validation">Validation / Pilot</option>
+                          <option value="Early Revenue">Early Revenue</option>
+                          <option value="Scaling">Scaling / Commercialization</option>
+                        </select>
+                        <input
+                          placeholder="Business Model (e.g. SaaS, B2B)"
+                          value={categoryDetails.businessModel}
+                          onChange={(e) =>
+                            setCategoryDetails({ ...categoryDetails, businessModel: e.target.value })
+                          }
+                          className="px-3 py-2 text-sm bg-surface border border-hairline rounded-lg"
+                        />
+                      </>
+                    )}
+                    {applicantType === 'new_founder' && (
+                      <>
+                        <input
+                          placeholder="Govt ID / Passport Reference (Optional)"
+                          value={categoryDetails.founderIdRef}
+                          onChange={(e) =>
+                            setCategoryDetails({ ...categoryDetails, founderIdRef: e.target.value })
+                          }
+                          className="px-3 py-2 text-sm bg-surface border border-hairline rounded-lg"
+                        />
+                        <input
+                          placeholder="LinkedIn Profile URL (https://...)"
+                          value={categoryDetails.linkedinUrl}
+                          onChange={(e) =>
+                            setCategoryDetails({ ...categoryDetails, linkedinUrl: e.target.value })
+                          }
+                          className="sm:col-span-2 px-3 py-2 text-sm bg-surface border border-hairline rounded-lg"
+                        />
+                      </>
+                    )}
+                  </div>
+
+                  {/* Admin-Managed Active Mentor Selection */}
+                  <div className="pt-1">
+                    <label className="block text-xs font-semibold text-navy-900 mb-1.5">
+                      Preferred Mentor Selection (Active AIF Mentors Only)
+                    </label>
+                    <select
+                      value={selectedMentorId}
+                      onChange={(e) => setSelectedMentorId(e.target.value)}
+                      className="w-full px-3.5 py-2.5 text-sm border border-hairline rounded-lg bg-surface"
+                    >
+                      <option value="">Let Admin assign the best mentor for my startup</option>
+                      {activeMentors.map((m) => (
+                        <option key={m.id} value={m.id}>
+                          {m.name} — {m.expertise || m.organization || 'AIF Mentor'}
+                        </option>
+                      ))}
+                    </select>
+                    {activeMentors.length === 0 && (
+                      <p className="text-[11px] text-ink-muted mt-1">
+                        No active mentors published yet. Admin will assign a mentor after review.
+                      </p>
+                    )}
+                  </div>
                 </div>
                 <div>
                   <label className="block text-xs font-semibold text-navy-900 mb-1.5">1. Name of Startup *</label>

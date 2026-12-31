@@ -43,6 +43,11 @@
     color: var(--color-ink);
     background-color: var(--color-canvas);
     scroll-behavior: smooth;
+    overflow-x: clip;
+  }
+
+  body {
+    overflow-x: clip;
   }
 
   h1, h2, h3, h4, .font-display {
@@ -121,7 +126,8 @@
   .aif-carousel-track,
   .aif-float-y,
   .aif-float-diag,
-  .aif-spin-slow {
+  .aif-spin-slow,
+  .aif-spin-reverse {
     animation: none !important;
   }
 }
@@ -166,6 +172,11 @@
 
 .aif-spin-slow {
   animation: aif-spin-slow 24s linear infinite;
+  will-change: transform;
+}
+
+.aif-spin-reverse {
+  animation: aif-spin-slow 18s linear infinite reverse;
   will-change: transform;
 }
 

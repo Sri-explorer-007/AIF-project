@@ -146,6 +146,9 @@ export const startupApplications = pgTable(
     meetingScheduledAt: text('meeting_scheduled_at').default(''),
     meetingNotes: text('meeting_notes').default(''),
     assignedEvaluatorId: integer('assigned_evaluator_id'),
+    selectedMentorId: integer('selected_mentor_id'),
+    assignedMentorId: integer('assigned_mentor_id'),
+    scoresReleased: boolean('scores_released').notNull().default(false),
     correctionRequest: text('correction_request').default(''),
     step1Details: jsonb('step1_details').$type<Record<string, unknown>>().notNull().default({}),
     step2Team: jsonb('step2_team').$type<Array<Record<string, unknown>>>().notNull().default([]),
@@ -165,6 +168,26 @@ export const startupApplications = pgTable(
   }),
 );
 
+// 5b. Multi-Evaluator Assignment Junction
+export const applicationEvaluators = pgTable(
+  'application_evaluators',
+  {
+    id: serial('id').primaryKey(),
+    applicationId: integer('application_id')
+      .references(() => startupApplications.id, { onDelete: 'cascade' })
+      .notNull(),
+    evaluatorUserId: integer('evaluator_user_id')
+      .references(() => users.id, { onDelete: 'cascade' })
+      .notNull(),
+    assignedBy: integer('assigned_by'),
+    status: text('status').notNull().default('assigned'), // assigned | in_progress | completed
+    createdAt: timestamp('created_at').defaultNow().notNull(),
+  },
+  (table) => ({
+    appEvalUnique: uniqueIndex('app_eval_unique_uidx').on(table.applicationId, table.evaluatorUserId),
+  }),
+);
+
 // 6. Committee Evaluations
 export const evaluations = pgTable(
   'evaluations',
@@ -181,11 +204,20 @@ export const evaluations = pgTable(
     marketScore: integer('market_score').notNull().default(0),
     teamScore: integer('team_score').notNull().default(0),
     feasibilityScore: integer('feasibility_score').notNull().default(0),
+    totalScore: integer('total_score').notNull().default(0),
+    maxScore: integer('max_score').notNull().default(100),
+    criteriaScores: jsonb('criteria_scores').$type<Record<string, { score: number; max: number; remarks?: string }>>().default({}),
+    strengths: text('strengths').default(''),
+    concerns: text('concerns').default(''),
+    conditions: text('conditions').default(''),
+    status: text('status').notNull().default('submitted'), // draft | submitted
+    isLocked: boolean('is_locked').notNull().default(false),
     conflictOfInterest: boolean('conflict_of_interest').notNull().default(false),
     comments: text('comments').default(''),
     recommendation: text('recommendation').notNull().default('info_required'), // approved | approved_conditions | deferred | rejected | info_required
     presentationDate: text('presentation_date').default(''),
     createdAt: timestamp('created_at').defaultNow().notNull(),
+    updatedAt: timestamp('updated_at').defaultNow().notNull(),
   },
   (table) => ({
     appIdx: index('evaluations_app_idx').on(table.applicationId),
@@ -242,6 +274,8 @@ export const mentors = pgTable('mentors', {
   id: serial('id').primaryKey(),
   userId: integer('user_id').references(() => users.id, { onDelete: 'set null' }),
   name: text('name').notNull(),
+  email: text('email').default(''),
+  phone: text('phone').default(''),
   organization: text('organization').notNull(),
   designation: text('designation').notNull(),
   experienceYears: integer('experience_years').default(10),
@@ -250,6 +284,7 @@ export const mentors = pgTable('mentors', {
   availability: text('availability').default('Weekdays 2–5 PM'),
   bio: text('bio').default(''),
   photoUrl: text('photo_url').default(''),
+  isActive: boolean('is_active').notNull().default(true),
   isPublic: boolean('is_public').notNull().default(true),
   createdAt: timestamp('created_at').defaultNow().notNull(),
 });
@@ -358,6 +393,13 @@ export const visitors = pgTable(
     groupSize: integer('group_size').notNull().default(1),
     status: text('status').notNull().default('pending'), // pending | approved | rejected | checked_in | checked_out | revoked
     passToken: text('pass_token').notNull().unique(),
+    photoUrl: text('photo_url').default(''),
+    entryGate: text('entry_gate').default(''),
+    exitGate: text('exit_gate').default(''),
+    entryConfirmedBy: integer('entry_confirmed_by'),
+    exitConfirmedBy: integer('exit_confirmed_by'),
+    qrValidatedAt: timestamp('qr_validated_at'),
+    notes: text('notes').default(''),
     passExpiresAt: timestamp('pass_expires_at'),
     checkInAt: timestamp('check_in_at'),
     checkOutAt: timestamp('check_out_at'),
@@ -365,6 +407,45 @@ export const visitors = pgTable(
   },
   (table) => ({
     statusIdx: index('visitors_status_idx').on(table.status),
+  }),
+);
+
+// 14b. Permanent / Common Visitor Registration QR Code (Admin-controlled)
+export const visitorQrConfig = pgTable('visitor_qr_config', {
+  id: serial('id').primaryKey(),
+  qrCodeToken: text('qr_code_token').notNull().unique(),
+  label: text('label').notNull().default('AIF Main Entrance Visitor Registration'),
+  isActive: boolean('is_active').notNull().default(true),
+  createdBy: integer('created_by'),
+  createdAt: timestamp('created_at').defaultNow().notNull(),
+  updatedAt: timestamp('updated_at').defaultNow().notNull(),
+});
+
+// 14c. Centralized Admin Meeting Management
+export const meetings = pgTable(
+  'meetings',
+  {
+    id: serial('id').primaryKey(),
+    title: text('title').notNull(),
+    meetingType: text('meeting_type').notNull().default('interview'), // evaluation | interview | mentoring | onboarding | general
+    applicationId: integer('application_id').references(() => startupApplications.id, { onDelete: 'set null' }),
+    startupId: integer('startup_id').references(() => startups.id, { onDelete: 'set null' }),
+    applicantUserId: integer('applicant_user_id').references(() => users.id, { onDelete: 'set null' }),
+    evaluatorUserId: integer('evaluator_user_id').references(() => users.id, { onDelete: 'set null' }),
+    mentorId: integer('mentor_id').references(() => mentors.id, { onDelete: 'set null' }),
+    scheduledAt: text('scheduled_at').notNull(),
+    venue: text('venue').default('AIF Conference Room'),
+    onlineLink: text('online_link').default(''),
+    agenda: text('agenda').notNull(),
+    notes: text('notes').default(''),
+    outcomes: text('outcomes').default(''),
+    status: text('status').notNull().default('scheduled'), // scheduled | rescheduled | completed | cancelled
+    createdBy: integer('created_by'),
+    createdAt: timestamp('created_at').defaultNow().notNull(),
+    updatedAt: timestamp('updated_at').defaultNow().notNull(),
+  },
+  (table) => ({
+    statusIdx: index('meetings_status_idx').on(table.status),
   }),
 );
 

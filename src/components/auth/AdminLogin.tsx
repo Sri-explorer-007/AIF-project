@@ -1,4 +1,4 @@
-import { useState, type FormEvent } from 'react';
+import { useEffect, useState, type FormEvent } from 'react';
 import {
   AlertTriangle,
   ArrowLeft,
@@ -6,9 +6,13 @@ import {
   EyeOff,
   Lock,
   Mail,
-  ShieldCheck,
 } from 'lucide-react';
-import { logOut, resetPassword, signInWithEmail, signInWithGoogle } from '../../lib/firebase.ts';
+import {
+  claimAdminBootstrap,
+  logOut,
+  resetPassword,
+  signInWithEmail,
+} from '../../lib/firebase.ts';
 import { ADMIN_ROLE_LIST, type UserProfile } from '../../lib/types.ts';
 import { AIF_LOGO_PATH } from '../ui/LoadingScreen.tsx';
 import { useToast } from '../ui/Toast.tsx';
@@ -27,14 +31,36 @@ export function AdminLogin({
   onBackHome,
 }: AdminLoginProps) {
   const { notify } = useToast();
-  const [mode, setMode] = useState<'login' | 'forgot'>('login');
-  const [email, setEmail] = useState('');
+  const [mode, setMode] = useState<'login' | 'forgot' | 'setup'>('login');
+  const [email, setEmail] = useState('anbu@mail.com');
   const [password, setPassword] = useState('');
+  const [confirmPassword, setConfirmPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
   const [busy, setBusy] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
   const [deniedUser, setDeniedUser] = useState<UserProfile | null>(null);
   const [resetSent, setResetSent] = useState(false);
+  const [needsSetup, setNeedsSetup] = useState(false);
+
+  useEffect(() => {
+    let active = true;
+    fetch('/api/admin/bootstrap-status')
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data) => {
+        if (!active || !data) return;
+        if (typeof data.adminEmail === 'string' && data.adminEmail) {
+          setEmail(data.adminEmail);
+        }
+        if (data.needsSetup === true) {
+          setNeedsSetup(true);
+          setMode('setup');
+        }
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, []);
 
   const verifyAdminRole = (user: UserProfile | null) => {
     if (!user) return;
@@ -64,25 +90,32 @@ export function AdminLogin({
       if (code === 'auth/invalid-credential' || code === 'auth/wrong-password' || code === 'auth/user-not-found') {
         setErrorMsg('Invalid administrator credentials.');
       } else {
-        setErrorMsg('Authentication failed. Use your authorized Google account or valid credentials.');
+        setErrorMsg('Authentication failed. Please check your administrator email and password.');
       }
     } finally {
       setBusy(false);
     }
   };
 
-  const handleGoogleLogin = async () => {
+  const handleBootstrapSetup = async (e: FormEvent) => {
+    e.preventDefault();
     setErrorMsg('');
-    setDeniedUser(null);
+    if (password.length < 8) {
+      setErrorMsg('Password must be at least 8 characters long.');
+      return;
+    }
+    if (password !== confirmPassword) {
+      setErrorMsg('Passwords do not match.');
+      return;
+    }
     setBusy(true);
     try {
-      await signInWithGoogle();
+      await claimAdminBootstrap(email, password);
+      setNeedsSetup(false);
       const user = await onAuthenticated();
       verifyAdminRole(user);
-    } catch (error: any) {
-      if (error?.code !== 'auth/popup-closed-by-user') {
-        setErrorMsg('Google sign-in was interrupted.');
-      }
+    } catch (err: any) {
+      setErrorMsg(err?.message || 'Setup failed. Please try again.');
     } finally {
       setBusy(false);
     }
@@ -134,7 +167,11 @@ export function AdminLogin({
               Restricted Access · Admin Portal
             </div>
             <h1 className="font-display text-2xl font-bold">
-              {mode === 'login' ? 'Administrator Sign In' : 'Admin Password Reset'}
+              {mode === 'setup'
+                ? 'Initialize Admin Account'
+                : mode === 'login'
+                  ? 'Administrator Sign In'
+                  : 'Admin Password Reset'}
             </h1>
             <p className="text-xs text-white/85 mt-1">
               Centralized management console for AIF authorized officers.
@@ -171,77 +208,155 @@ export function AdminLogin({
               </div>
             )}
 
-            {mode === 'login' ? (
-              <>
-                <form onSubmit={handleEmailLogin} className="space-y-4">
-                  <div>
-                    <label className="block text-xs font-semibold text-navy-900 mb-1.5">
-                      Administrator Email
-                    </label>
-                    <div className="relative">
-                      <Mail className="w-4 h-4 text-ink-muted absolute left-3 top-1/2 -translate-y-1/2" />
-                      <input
-                        type="email"
-                        required
-                        value={email}
-                        onChange={(e) => setEmail(e.target.value)}
-                        placeholder="admin@act.edu.in"
-                        className="w-full pl-9 pr-3.5 py-2.5 text-sm border border-hairline rounded-lg bg-surface"
-                      />
-                    </div>
+            {mode === 'setup' ? (
+              <form onSubmit={handleBootstrapSetup} className="space-y-4">
+                <p className="text-xs text-ink-secondary leading-relaxed">
+                  First-time setup: set the password for the primary administrator account (<strong>{email}</strong>). Once saved, this setup screen locks automatically.
+                </p>
+                <div>
+                  <label className="block text-xs font-semibold text-navy-900 mb-1.5">
+                    Administrator Email
+                  </label>
+                  <div className="relative">
+                    <Mail className="w-4 h-4 text-ink-muted absolute left-3 top-1/2 -translate-y-1/2" />
+                    <input
+                      type="email"
+                      required
+                      readOnly
+                      value={email}
+                      className="w-full pl-9 pr-3.5 py-2.5 text-sm border border-hairline rounded-lg bg-surface-muted text-ink-secondary"
+                    />
                   </div>
-                  <div>
-                    <div className="flex items-center justify-between mb-1.5">
-                      <label className="block text-xs font-semibold text-navy-900">Password</label>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setMode('forgot');
-                          setErrorMsg('');
-                        }}
-                        className="text-xs font-semibold text-royal-600 hover:underline cursor-pointer"
-                      >
-                        Forgot Password?
-                      </button>
-                    </div>
-                    <div className="relative">
-                      <Lock className="w-4 h-4 text-ink-muted absolute left-3 top-1/2 -translate-y-1/2" />
-                      <input
-                        type={showPassword ? 'text' : 'password'}
-                        required
-                        value={password}
-                        onChange={(e) => setPassword(e.target.value)}
-                        placeholder="Enter admin password"
-                        className="w-full pl-9 pr-10 py-2.5 text-sm border border-hairline rounded-lg bg-surface"
-                      />
-                      <button
-                        type="button"
-                        onClick={() => setShowPassword((v) => !v)}
-                        className="absolute right-3 top-1/2 -translate-y-1/2 text-ink-muted"
-                      >
-                        {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
-                      </button>
-                    </div>
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-navy-900 mb-1.5">
+                    Set Password (min. 8 characters)
+                  </label>
+                  <div className="relative">
+                    <Lock className="w-4 h-4 text-ink-muted absolute left-3 top-1/2 -translate-y-1/2" />
+                    <input
+                      type={showPassword ? 'text' : 'password'}
+                      required
+                      minLength={8}
+                      value={password}
+                      onChange={(e) => setPassword(e.target.value)}
+                      placeholder="Enter admin password"
+                      className="w-full pl-9 pr-10 py-2.5 text-sm border border-hairline rounded-lg bg-surface"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowPassword((v) => !v)}
+                      className="absolute right-3 top-1/2 -translate-y-1/2 text-ink-muted"
+                    >
+                      {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                    </button>
                   </div>
-                  <button
-                    type="submit"
-                    disabled={busy}
-                    className="w-full py-2.5 text-sm font-semibold text-white bg-navy-900 hover:bg-royal-600 rounded-lg disabled:opacity-60 cursor-pointer"
-                  >
-                    {busy ? 'Verifying...' : 'Sign In to Admin Console'}
-                  </button>
-                </form>
-
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-navy-900 mb-1.5">
+                    Confirm Password
+                  </label>
+                  <div className="relative">
+                    <Lock className="w-4 h-4 text-ink-muted absolute left-3 top-1/2 -translate-y-1/2" />
+                    <input
+                      type={showPassword ? 'text' : 'password'}
+                      required
+                      minLength={8}
+                      value={confirmPassword}
+                      onChange={(e) => setConfirmPassword(e.target.value)}
+                      placeholder="Re-enter admin password"
+                      className="w-full pl-9 pr-3.5 py-2.5 text-sm border border-hairline rounded-lg bg-surface"
+                    />
+                  </div>
+                </div>
                 <button
-                  type="button"
+                  type="submit"
                   disabled={busy}
-                  onClick={handleGoogleLogin}
-                  className="w-full py-2.5 text-sm font-semibold text-navy-900 border border-hairline-strong hover:bg-surface-muted rounded-lg flex items-center justify-center gap-2 disabled:opacity-60 cursor-pointer"
+                  className="w-full py-2.5 text-sm font-semibold text-white bg-navy-900 hover:bg-royal-600 rounded-lg disabled:opacity-60 cursor-pointer"
                 >
-                  <ShieldCheck className="w-4 h-4 text-royal-600" />
-                  Verify with Authorized Google Account
+                  {busy ? 'Initializing...' : 'Save Password & Sign In'}
                 </button>
-              </>
+                {!needsSetup && (
+                  <button
+                    type="button"
+                    onClick={() => setMode('login')}
+                    className="w-full text-xs font-semibold text-ink-secondary cursor-pointer"
+                  >
+                    ← Back to Admin Login
+                  </button>
+                )}
+              </form>
+            ) : mode === 'login' ? (
+              <form onSubmit={handleEmailLogin} className="space-y-4">
+                <div>
+                  <label className="block text-xs font-semibold text-navy-900 mb-1.5">
+                    Administrator Email
+                  </label>
+                  <div className="relative">
+                    <Mail className="w-4 h-4 text-ink-muted absolute left-3 top-1/2 -translate-y-1/2" />
+                    <input
+                      type="email"
+                      required
+                      value={email}
+                      onChange={(e) => setEmail(e.target.value)}
+                      placeholder="anbu@mail.com"
+                      className="w-full pl-9 pr-3.5 py-2.5 text-sm border border-hairline rounded-lg bg-surface"
+                    />
+                  </div>
+                </div>
+                <div>
+                  <div className="flex items-center justify-between mb-1.5">
+                    <label className="block text-xs font-semibold text-navy-900">Password</label>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setMode('forgot');
+                        setErrorMsg('');
+                      }}
+                      className="text-xs font-semibold text-royal-600 hover:underline cursor-pointer"
+                    >
+                      Forgot Password?
+                    </button>
+                  </div>
+                  <div className="relative">
+                    <Lock className="w-4 h-4 text-ink-muted absolute left-3 top-1/2 -translate-y-1/2" />
+                    <input
+                      type={showPassword ? 'text' : 'password'}
+                      required
+                      value={password}
+                      onChange={(e) => setPassword(e.target.value)}
+                      placeholder="Enter admin password"
+                      className="w-full pl-9 pr-10 py-2.5 text-sm border border-hairline rounded-lg bg-surface"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowPassword((v) => !v)}
+                      className="absolute right-3 top-1/2 -translate-y-1/2 text-ink-muted"
+                    >
+                      {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                    </button>
+                  </div>
+                </div>
+                <button
+                  type="submit"
+                  disabled={busy}
+                  className="w-full py-2.5 text-sm font-semibold text-white bg-navy-900 hover:bg-royal-600 rounded-lg disabled:opacity-60 cursor-pointer"
+                >
+                  {busy ? 'Verifying...' : 'Sign In to Admin Console'}
+                </button>
+                {needsSetup && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMode('setup');
+                      setErrorMsg('');
+                    }}
+                    className="w-full text-xs font-semibold text-royal-600 hover:underline cursor-pointer"
+                  >
+                    First-time admin setup →
+                  </button>
+                )}
+              </form>
             ) : (
               <form onSubmit={handleReset} className="space-y-4">
                 {resetSent && (

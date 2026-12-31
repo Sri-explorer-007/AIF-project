@@ -401,11 +401,12 @@ export function AdminProgressReportsSection() {
 export function AdminGallerySection() {
   const { notify } = useToast();
   const [items, setItems] = useState<GalleryItem[]>([]);
+  const [editingId, setEditingId] = useState<number | null>(null);
   const [form, setForm] = useState({
     title: '',
     caption: '',
     category: 'Events',
-    imageUrl: '/src/assets/images/event_pitch_day_1798017279849.jpg',
+    imageUrl: '',
     eventDate: new Date().toISOString().slice(0, 10),
     sortOrder: 0,
   });
@@ -422,16 +423,79 @@ export function AdminGallerySection() {
     load();
   }, [load]);
 
-  const addItem = async (e: FormEvent) => {
-    e.preventDefault();
-    const res = await authFetch('/api/gallery', { method: 'POST', body: JSON.stringify(form) });
-    if (!res.ok) {
-      notify('Could not add gallery photo.', 'error');
+  const handleFileUpload = (file: File | null) => {
+    if (!file) return;
+    if (!file.type.startsWith('image/')) {
+      notify('Please select a valid image file (JPG, PNG, WebP).', 'error');
       return;
     }
-    notify('Gallery item published to homepage carousel.', 'success');
-    setForm({ title: '', caption: '', category: 'Events', imageUrl: '/src/assets/images/event_pitch_day_1798017279849.jpg', eventDate: new Date().toISOString().slice(0, 10), sortOrder: 0 });
+    if (file.size > 1_800_000) {
+      notify('Image must be under 1.8 MB. Please compress or provide an image URL.', 'error');
+      return;
+    }
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (typeof reader.result === 'string') {
+        setForm((prev) => ({ ...prev, imageUrl: reader.result as string }));
+      }
+    };
+    reader.readAsDataURL(file);
+  };
+
+  const resetForm = () => {
+    setEditingId(null);
+    setForm({
+      title: '',
+      caption: '',
+      category: 'Events',
+      imageUrl: '',
+      eventDate: new Date().toISOString().slice(0, 10),
+      sortOrder: items.length,
+    });
+  };
+
+  const submitItem = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!form.imageUrl.trim()) {
+      notify('Upload a photo or paste an image URL.', 'error');
+      return;
+    }
+    const isEdit = editingId !== null;
+    const res = await authFetch(isEdit ? `/api/gallery/${editingId}` : '/api/gallery', {
+      method: isEdit ? 'PATCH' : 'POST',
+      body: JSON.stringify({ ...form, sortOrder: Number(form.sortOrder) || 0 }),
+    });
+    if (!res.ok) {
+      notify(isEdit ? 'Could not update gallery photo.' : 'Could not add gallery photo.', 'error');
+      return;
+    }
+    notify(
+      isEdit ? 'Gallery photo updated.' : 'Gallery photo published to homepage.',
+      'success',
+    );
+    resetForm();
     await load();
+  };
+
+  const startEdit = (item: GalleryItem) => {
+    setEditingId(item.id);
+    setForm({
+      title: item.title || '',
+      caption: item.caption || '',
+      category: item.category || 'Events',
+      imageUrl: item.imageUrl || '',
+      eventDate: item.eventDate || new Date().toISOString().slice(0, 10),
+      sortOrder: Number(item.sortOrder) || 0,
+    });
+  };
+
+  const changeOrder = async (item: GalleryItem, delta: number) => {
+    const nextOrder = Math.max(0, (Number(item.sortOrder) || 0) + delta);
+    const res = await authFetch(`/api/gallery/${item.id}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ sortOrder: nextOrder }),
+    });
+    if (res.ok) await load();
   };
 
   const toggleActive = async (item: GalleryItem) => {
@@ -445,44 +509,90 @@ export function AdminGallerySection() {
   const removeItem = async (id: number) => {
     await authFetch(`/api/gallery/${id}`, { method: 'DELETE' });
     notify('Gallery item removed.', 'info');
+    if (editingId === id) resetForm();
     await load();
   };
 
   return (
     <div className="grid lg:grid-cols-12 gap-6">
-      <form onSubmit={addItem} className="lg:col-span-4 bg-surface border border-hairline rounded-2xl p-5 space-y-3 h-fit">
-        <h3 className="text-sm font-bold text-navy-900 inline-flex items-center gap-2">
-          <ImageIcon className="w-4 h-4 text-royal-600" /> Add Gallery Photo
-        </h3>
+      <form onSubmit={submitItem} className="lg:col-span-4 bg-surface border border-hairline rounded-2xl p-5 space-y-3 h-fit">
+        <div className="flex items-center justify-between gap-2">
+          <h3 className="text-sm font-bold text-navy-900 inline-flex items-center gap-2">
+            <ImageIcon className="w-4 h-4 text-royal-600" />
+            {editingId !== null ? 'Edit Gallery Photo' : 'Upload Gallery Photo'}
+          </h3>
+          {editingId !== null && (
+            <button type="button" onClick={resetForm} className="text-xs font-semibold text-ink-muted hover:text-navy-900 cursor-pointer">
+              Cancel
+            </button>
+          )}
+        </div>
         <input required placeholder="Title *" value={form.title} onChange={(e) => setForm({ ...form, title: e.target.value })} className="w-full px-3 py-2 text-sm border border-hairline rounded-lg" />
         <input placeholder="Category (Events, Labs, Pitch Day)" value={form.category} onChange={(e) => setForm({ ...form, category: e.target.value })} className="w-full px-3 py-2 text-sm border border-hairline rounded-lg" />
-        <input required placeholder="Image URL" value={form.imageUrl} onChange={(e) => setForm({ ...form, imageUrl: e.target.value })} className="w-full px-3 py-2 text-xs font-mono border border-hairline rounded-lg" />
-        <input type="date" value={form.eventDate} onChange={(e) => setForm({ ...form, eventDate: e.target.value })} className="w-full px-3 py-2 text-sm border border-hairline rounded-lg" />
+        <div className="space-y-1.5">
+          <label className="block text-[11px] font-semibold text-ink-secondary">Upload Image File (max 1.8 MB)</label>
+          <input
+            type="file"
+            accept="image/*"
+            onChange={(e) => handleFileUpload(e.target.files?.[0] || null)}
+            className="w-full text-xs file:mr-3 file:py-1.5 file:px-3 file:rounded-lg file:border-0 file:bg-royal-50 file:text-royal-600 file:font-semibold hover:file:bg-royal-100"
+          />
+          <input
+            placeholder="Or paste Image URL"
+            value={form.imageUrl.startsWith('data:') ? '' : form.imageUrl}
+            onChange={(e) => setForm({ ...form, imageUrl: e.target.value })}
+            className="w-full px-3 py-2 text-xs font-mono border border-hairline rounded-lg"
+          />
+          {form.imageUrl && (
+            <img src={form.imageUrl} alt="Preview" className="h-24 w-full object-cover rounded-lg border border-hairline" />
+          )}
+        </div>
+        <div className="grid grid-cols-2 gap-2">
+          <input type="date" value={form.eventDate} onChange={(e) => setForm({ ...form, eventDate: e.target.value })} className="px-3 py-2 text-sm border border-hairline rounded-lg" />
+          <input type="number" min={0} placeholder="Order" title="Display Order (0 = first)" value={form.sortOrder} onChange={(e) => setForm({ ...form, sortOrder: Number(e.target.value) })} className="px-3 py-2 text-sm border border-hairline rounded-lg" />
+        </div>
         <textarea rows={2} placeholder="Short caption" value={form.caption} onChange={(e) => setForm({ ...form, caption: e.target.value })} className="w-full px-3 py-2 text-sm border border-hairline rounded-lg" />
         <button type="submit" className="w-full px-4 py-2 text-xs font-semibold text-white bg-navy-900 rounded-lg cursor-pointer">
-          Publish to Gallery
+          {editingId !== null ? 'Save Photo Changes' : 'Publish to Gallery'}
         </button>
       </form>
       <div className="lg:col-span-8 grid sm:grid-cols-2 gap-4">
         {items.map((item) => (
           <div key={item.id} className="bg-surface border border-hairline rounded-2xl overflow-hidden flex flex-col">
-            <img src={item.imageUrl} alt={item.title} className="h-36 w-full object-cover" />
+            <img src={item.imageUrl} alt={item.title} className="h-36 w-full object-cover bg-surface-muted" />
             <div className="p-4 flex-1 flex flex-col justify-between gap-2">
               <div>
-                <p className="text-[11px] text-royal-600 font-medium">{item.category} · {item.eventDate}</p>
+                <p className="text-[11px] text-royal-600 font-medium">
+                  {item.category} · {item.eventDate} · Order {item.sortOrder ?? 0}
+                </p>
                 <p className="text-sm font-bold text-navy-900">{item.title}</p>
+                {item.caption && <p className="text-xs text-ink-secondary mt-0.5 line-clamp-2">{item.caption}</p>}
               </div>
-              <div className="flex items-center justify-between pt-2 border-t border-hairline">
-                <button onClick={() => toggleActive(item)} className={`text-xs font-semibold cursor-pointer ${item.isActive ? 'text-emerald-700' : 'text-ink-muted'}`}>
-                  {item.isActive ? 'Active on Home' : 'Hidden'}
-                </button>
-                <button onClick={() => removeItem(item.id)} className="text-xs text-red-700 inline-flex items-center gap-1 cursor-pointer">
-                  <Trash2 className="w-3.5 h-3.5" /> Remove
-                </button>
+              <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-hairline text-xs">
+                <div className="flex items-center gap-2">
+                  <button type="button" onClick={() => changeOrder(item, -1)} className="px-1.5 py-0.5 border border-hairline rounded text-navy-900 hover:bg-surface-muted cursor-pointer" title="Move Earlier">↑</button>
+                  <button type="button" onClick={() => changeOrder(item, 1)} className="px-1.5 py-0.5 border border-hairline rounded text-navy-900 hover:bg-surface-muted cursor-pointer" title="Move Later">↓</button>
+                  <button type="button" onClick={() => toggleActive(item)} className={`font-semibold cursor-pointer ${item.isActive ? 'text-emerald-700' : 'text-ink-muted'}`}>
+                    {item.isActive ? 'Visible' : 'Hidden'}
+                  </button>
+                </div>
+                <div className="flex items-center gap-2.5">
+                  <button type="button" onClick={() => startEdit(item)} className="text-royal-600 inline-flex items-center gap-1 font-semibold cursor-pointer">
+                    <Pencil className="w-3.5 h-3.5" /> Edit
+                  </button>
+                  <button type="button" onClick={() => removeItem(item.id)} className="text-red-700 inline-flex items-center gap-1 font-semibold cursor-pointer">
+                    <Trash2 className="w-3.5 h-3.5" /> Delete
+                  </button>
+                </div>
               </div>
             </div>
           </div>
         ))}
+        {items.length === 0 && (
+          <div className="sm:col-span-2 bg-surface border border-hairline rounded-2xl p-10 text-center text-sm text-ink-muted">
+            No gallery photos uploaded yet. Use the form on the left to add event and campus photos.
+          </div>
+        )}
       </div>
     </div>
   );
@@ -491,13 +601,15 @@ export function AdminGallerySection() {
 export function AdminAnnouncementsSection() {
   const { notify } = useToast();
   const [items, setItems] = useState<AnnouncementResource[]>([]);
+  const [editingId, setEditingId] = useState<number | null>(null);
   const [form, setForm] = useState({
     title: '',
-    category: 'guideline',
+    category: 'instruction',
     targetAudience: 'all',
     body: '',
     fileName: '',
     fileUrl: '',
+    isPublished: true,
   });
 
   const load = useCallback(async () => {
@@ -512,29 +624,72 @@ export function AdminAnnouncementsSection() {
     load();
   }, [load]);
 
-  const addItem = async (e: FormEvent) => {
+  const resetForm = () => {
+    setEditingId(null);
+    setForm({ title: '', category: 'instruction', targetAudience: 'all', body: '', fileName: '', fileUrl: '', isPublished: true });
+  };
+
+  const submitItem = async (e: FormEvent) => {
     e.preventDefault();
-    const res = await authFetch('/api/announcements', { method: 'POST', body: JSON.stringify(form) });
+    const isEdit = editingId !== null;
+    const res = await authFetch(isEdit ? `/api/announcements/${editingId}` : '/api/announcements', {
+      method: isEdit ? 'PATCH' : 'POST',
+      body: JSON.stringify(form),
+    });
     if (!res.ok) {
-      notify('Could not publish announcement.', 'error');
+      notify(isEdit ? 'Could not update announcement.' : 'Could not publish announcement.', 'error');
       return;
     }
-    notify('Announcement published to member dashboards.', 'success');
-    setForm({ title: '', category: 'guideline', targetAudience: 'all', body: '', fileName: '', fileUrl: '' });
+    notify(isEdit ? 'Announcement updated.' : 'Announcement saved & published.', 'success');
+    resetForm();
     await load();
+  };
+
+  const startEdit = (item: AnnouncementResource) => {
+    setEditingId(item.id);
+    setForm({
+      title: item.title || '',
+      category: item.category || 'instruction',
+      targetAudience: item.targetAudience || 'all',
+      body: item.body || '',
+      fileName: item.fileName || '',
+      fileUrl: item.fileUrl || '',
+      isPublished: item.isPublished !== false,
+    });
+  };
+
+  const togglePublished = async (item: AnnouncementResource) => {
+    const res = await authFetch(`/api/announcements/${item.id}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ isPublished: !item.isPublished }),
+    });
+    if (res.ok) {
+      notify(item.isPublished ? 'Announcement unpublished.' : 'Announcement published.', 'success');
+      await load();
+    }
   };
 
   const remove = async (id: number) => {
     await authFetch(`/api/announcements/${id}`, { method: 'DELETE' });
+    notify('Announcement removed.', 'info');
+    if (editingId === id) resetForm();
     await load();
   };
 
   return (
     <div className="grid lg:grid-cols-12 gap-6">
-      <form onSubmit={addItem} className="lg:col-span-5 bg-surface border border-hairline rounded-2xl p-5 space-y-3 h-fit">
-        <h3 className="text-sm font-bold text-navy-900 inline-flex items-center gap-2">
-          <Megaphone className="w-4 h-4 text-royal-600" /> Publish Announcement / Resource
-        </h3>
+      <form onSubmit={submitItem} className="lg:col-span-5 bg-surface border border-hairline rounded-2xl p-5 space-y-3 h-fit">
+        <div className="flex items-center justify-between gap-2">
+          <h3 className="text-sm font-bold text-navy-900 inline-flex items-center gap-2">
+            <Megaphone className="w-4 h-4 text-royal-600" />
+            {editingId !== null ? 'Edit Announcement' : 'Create Announcement / Important Note'}
+          </h3>
+          {editingId !== null && (
+            <button type="button" onClick={resetForm} className="text-xs font-semibold text-ink-muted hover:text-navy-900 cursor-pointer">
+              Cancel
+            </button>
+          )}
+        </div>
         <input required placeholder="Title *" value={form.title} onChange={(e) => setForm({ ...form, title: e.target.value })} className="w-full px-3 py-2 text-sm border border-hairline rounded-lg" />
         <div className="grid grid-cols-2 gap-3">
           <select value={form.category} onChange={(e) => setForm({ ...form, category: e.target.value })} className="px-3 py-2 text-sm border border-hairline rounded-lg bg-surface">
@@ -555,26 +710,55 @@ export function AdminAnnouncementsSection() {
             <option value="evaluators">Evaluators</option>
           </select>
         </div>
-        <textarea required rows={3} placeholder="Content / instructions *" value={form.body} onChange={(e) => setForm({ ...form, body: e.target.value })} className="w-full px-3 py-2 text-sm border border-hairline rounded-lg" />
-        <input placeholder="Resource File Name (optional)" value={form.fileName} onChange={(e) => setForm({ ...form, fileName: e.target.value })} className="w-full px-3 py-2 text-sm border border-hairline rounded-lg" />
+        <textarea required rows={3} placeholder="Description / institutional instructions *" value={form.body} onChange={(e) => setForm({ ...form, body: e.target.value })} className="w-full px-3 py-2 text-sm border border-hairline rounded-lg" />
+        <input placeholder="Attachment Label (optional)" value={form.fileName} onChange={(e) => setForm({ ...form, fileName: e.target.value })} className="w-full px-3 py-2 text-sm border border-hairline rounded-lg" />
         <input placeholder="Download URL (optional)" value={form.fileUrl} onChange={(e) => setForm({ ...form, fileUrl: e.target.value })} className="w-full px-3 py-2 text-xs font-mono border border-hairline rounded-lg" />
+        <label className="inline-flex items-center gap-2 text-xs text-ink-secondary cursor-pointer">
+          <input
+            type="checkbox"
+            checked={form.isPublished}
+            onChange={(e) => setForm({ ...form, isPublished: e.target.checked })}
+          />
+          Publish on public website
+        </label>
         <button type="submit" className="w-full px-4 py-2 text-xs font-semibold text-white bg-navy-900 rounded-lg cursor-pointer">
-          Publish
+          {editingId !== null ? 'Save Changes' : 'Publish Announcement'}
         </button>
       </form>
       <div className="lg:col-span-7 space-y-3">
         {items.map((item) => (
-          <div key={item.id} className="bg-surface border border-hairline rounded-2xl p-4 flex items-start justify-between gap-4">
-            <div>
-              <p className="text-[11px] font-semibold text-royal-600 uppercase">{humanize(item.category)} · {humanize(item.targetAudience)}</p>
-              <p className="text-sm font-bold text-navy-900 mt-0.5">{item.title}</p>
-              <p className="text-xs text-ink-secondary mt-1">{item.body}</p>
+          <div key={item.id} className="bg-surface border border-hairline rounded-2xl p-4 space-y-2">
+            <div className="flex flex-wrap items-start justify-between gap-2">
+              <div>
+                <p className="text-[11px] font-semibold text-royal-600 uppercase">
+                  {humanize(item.category)} · {humanize(item.targetAudience)}
+                  {item.createdAt ? ` · ${formatDate(item.createdAt)}` : ''}
+                </p>
+                <p className="text-sm font-bold text-navy-900 mt-0.5">{item.title}</p>
+              </div>
+              <span className={`text-[11px] font-bold ${item.isPublished ? 'text-emerald-700' : 'text-ink-muted'}`}>
+                {item.isPublished ? 'Published' : 'Draft'}
+              </span>
             </div>
-            <button onClick={() => remove(item.id)} className="text-xs text-red-700 shrink-0 cursor-pointer">
-              <Trash2 className="w-4 h-4" />
-            </button>
+            <p className="text-xs text-ink-secondary">{item.body}</p>
+            <div className="pt-2 border-t border-hairline flex flex-wrap items-center justify-end gap-3 text-xs">
+              <button type="button" onClick={() => togglePublished(item)} className="font-semibold text-navy-900 hover:text-royal-600 cursor-pointer">
+                {item.isPublished ? 'Unpublish' : 'Publish'}
+              </button>
+              <button type="button" onClick={() => startEdit(item)} className="inline-flex items-center gap-1 font-semibold text-royal-600 hover:underline cursor-pointer">
+                <Pencil className="w-3.5 h-3.5" /> Edit
+              </button>
+              <button type="button" onClick={() => remove(item.id)} className="inline-flex items-center gap-1 font-semibold text-red-700 hover:underline cursor-pointer">
+                <Trash2 className="w-3.5 h-3.5" /> Remove
+              </button>
+            </div>
           </div>
         ))}
+        {items.length === 0 && (
+          <div className="bg-surface border border-hairline rounded-2xl p-10 text-center text-sm text-ink-muted">
+            No announcements created yet.
+          </div>
+        )}
       </div>
     </div>
   );

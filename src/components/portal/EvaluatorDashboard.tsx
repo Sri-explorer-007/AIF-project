@@ -1,7 +1,15 @@
-import { useCallback, useEffect, useState, type FormEvent } from 'react';
-import { Calendar, CheckCircle2, ClipboardCheck, FileText, Printer, ShieldCheck } from 'lucide-react';
+import { useCallback, useEffect, useState } from 'react';
+import {
+  Calendar,
+  CheckCircle2,
+  ClipboardCheck,
+  Lock,
+  Printer,
+  Save,
+  Send,
+} from 'lucide-react';
 import { authFetch } from '../../lib/firebase.ts';
-import type { Agreement, UserProfile } from '../../lib/types.ts';
+import type { MeetingItem, UserProfile } from '../../lib/types.ts';
 import { APP_STATUS_LABELS } from '../../lib/types.ts';
 import { formatDate, humanize, statusColorClass } from '../../lib/utils.ts';
 import {
@@ -13,10 +21,8 @@ import {
 import {
   OFFICIAL_COMMITTEE_MEMBERS,
   OFFICIAL_EVAL_CRITERIA,
-  OFFICIAL_EVAL_DOCUMENTS,
 } from '../ui/AifLetterhead.tsx';
 import { useToast } from '../ui/Toast.tsx';
-import { AgreementModal } from './AgreementModal.tsx';
 
 interface EvaluatorDashboardProps {
   user: UserProfile;
@@ -24,60 +30,56 @@ interface EvaluatorDashboardProps {
 
 export function EvaluatorDashboard({ user }: EvaluatorDashboardProps) {
   const { notify } = useToast();
-  const [tab, setTab] = useState<'applications' | 'reports' | 'agreements'>('applications');
+  const [tab, setTab] = useState<'applications' | 'meetings' | 'reports'>('applications');
   const [apps, setApps] = useState<any[]>([]);
+  const [meetings, setMeetings] = useState<MeetingItem[]>([]);
   const [reports, setReports] = useState<any[]>([]);
-  const [agreements, setAgreements] = useState<Agreement[]>([]);
   const [loading, setLoading] = useState(true);
   const [activeApp, setActiveApp] = useState<any>(null);
-  const [previewAgreement, setPreviewAgreement] = useState<Agreement | null>(null);
+  const [criteriaList, setCriteriaList] = useState<{ key: string; label: string; max: number }[]>(
+    () => OFFICIAL_EVAL_CRITERIA.map((c) => ({ key: c.key, label: c.label, max: c.max })),
+  );
 
-  const [verifyForm, setVerifyForm] = useState({
-    panVerifiedStatus: 'verified',
-    docVerifiedStatus: 'verified',
-    meetingScheduledAt: '',
-    meetingNotes: '',
-    correctionRequest: '',
-  });
   const [scoreForm, setScoreForm] = useState({
     comments: '',
     strengths: '',
     concerns: '',
     conditions: '',
-    proposedSupport: 'Incubation space, mentoring, AICTE-IDEA Lab & testing facilities',
-    proposedPeriod: '2 Years (extendable by 6 months)',
     recommendation: 'approved',
   });
-  const [criteriaMarks, setCriteriaMarks] = useState<Record<string, number>>(() =>
-    Object.fromEntries(OFFICIAL_EVAL_CRITERIA.map((c) => [c.key, Math.round(c.max * 0.8)])),
-  );
+  const [criteriaMarks, setCriteriaMarks] = useState<Record<string, number>>({});
   const [criteriaRemarks, setCriteriaRemarks] = useState<Record<string, string>>({});
-  const [docsChecklist, setDocsChecklist] = useState<Record<string, { status: string; remarks: string }>>(() =>
-    Object.fromEntries(OFFICIAL_EVAL_DOCUMENTS.map((d) => [d, { status: 'NA', remarks: '' }])),
-  );
-  const [reportFeedback, setReportFeedback] = useState<Record<number, string>>({});
+  const [saving, setSaving] = useState(false);
 
-  const totalScore = OFFICIAL_EVAL_CRITERIA.reduce((sum, c) => sum + Number(criteriaMarks[c.key] ?? 0), 0);
+  const maxScore = criteriaList.reduce((sum, c) => sum + Number(c.max || 0), 0) || 100;
+  const totalScore = criteriaList.reduce((sum, c) => sum + Number(criteriaMarks[c.key] ?? 0), 0);
 
   const loadData = useCallback(async () => {
     setLoading(true);
     try {
-      const [aRes, rRes, agRes] = await Promise.all([
+      const [aRes, mRes, rRes, cfgRes] = await Promise.all([
         authFetch('/api/startup-applications'),
+        authFetch('/api/meetings'),
         authFetch('/api/startup-reports'),
-        authFetch('/api/agreements'),
+        fetch('/api/public/application-config'),
       ]);
       if (aRes.ok) {
         const d = await aRes.json();
         setApps(d.applications || []);
       }
+      if (mRes.ok) {
+        const d = await mRes.json();
+        setMeetings(d.meetings || []);
+      }
       if (rRes.ok) {
         const d = await rRes.json();
         setReports(d.reports || []);
       }
-      if (agRes.ok) {
-        const d = await agRes.json();
-        setAgreements(d.agreements || []);
+      if (cfgRes.ok) {
+        const d = await cfgRes.json();
+        if (Array.isArray(d?.config?.evaluationCriteria) && d.config.evaluationCriteria.length > 0) {
+          setCriteriaList(d.config.evaluationCriteria);
+        }
       }
     } catch {
       notify('Could not load evaluator workspace.', 'error');
@@ -92,96 +94,117 @@ export function EvaluatorDashboard({ user }: EvaluatorDashboardProps) {
 
   const openApp = (app: any) => {
     setActiveApp(app);
-    setVerifyForm({
-      panVerifiedStatus: app.panVerifiedStatus || 'pending',
-      docVerifiedStatus: app.docVerifiedStatus || 'pending',
-      meetingScheduledAt: app.meetingScheduledAt || '',
-      meetingNotes: app.meetingNotes || '',
-      correctionRequest: app.correctionRequest || '',
+    const existing = (app.evaluations || []).find((e: any) => e.evaluatorUserId === user.id) || (app.evaluations || [])[0];
+    const nextMarks: Record<string, number> = {};
+    const nextRemarks: Record<string, string> = {};
+    for (const c of criteriaList) {
+      const saved = existing?.criteriaScores?.[c.key];
+      nextMarks[c.key] = saved ? Number(saved.score) : 0;
+      nextRemarks[c.key] = saved?.remarks || '';
+    }
+    setCriteriaMarks(nextMarks);
+    setCriteriaRemarks(nextRemarks);
+    setScoreForm({
+      comments: existing?.comments || '',
+      strengths: existing?.strengths || '',
+      concerns: existing?.concerns || '',
+      conditions: existing?.conditions || '',
+      recommendation: existing?.recommendation || 'approved',
     });
   };
 
-  const saveVerification = async (e: FormEvent) => {
-    e.preventDefault();
-    if (!activeApp) return;
-    try {
-      const res = await authFetch(`/api/startup-applications/${activeApp.id}/verify`, {
-        method: 'PATCH',
-        body: JSON.stringify(verifyForm),
-      });
-      const json = await res.json();
-      if (!res.ok) {
-        notify(json.error || 'Could not update verification.', 'error');
-        return;
-      }
-      notify('Verification & meeting details updated.', 'success');
-      setActiveApp(null);
-      await loadData();
-    } catch {
-      notify('Network error updating verification.', 'error');
-    }
-  };
+  const myExistingEval = activeApp
+    ? (activeApp.evaluations || []).find((e: any) => e.evaluatorUserId === user.id) || (activeApp.evaluations || [])[0]
+    : null;
+  const isLocked = Boolean(myExistingEval?.isLocked);
 
-  const submitEvaluation = async (e: FormEvent) => {
-    e.preventDefault();
+  const saveEvaluation = async (submitMode: 'draft' | 'submitted') => {
     if (!activeApp) return;
-    const innovationScore = Math.min(25, Math.round((Number(criteriaMarks.innovation ?? 0) + Number(criteriaMarks.readiness ?? 0))));
-    const marketScore = Math.min(25, Math.round((Number(criteriaMarks.market ?? 0) + Number(criteriaMarks.validation ?? 0) + 5)));
-    const teamScore = Math.min(25, Math.round((Number(criteriaMarks.team ?? 0) + Number(criteriaMarks.collaboration ?? 0) * 0.6)));
-    const feasibilityScore = Math.min(25, Math.max(0, totalScore - innovationScore - marketScore - teamScore));
-    const breakdownText = OFFICIAL_EVAL_CRITERIA.map(
-      (c) => `${c.label}: ${criteriaMarks[c.key] ?? 0}/${c.max}`,
-    ).join(' | ');
+    if (isLocked) {
+      notify('This evaluation is already submitted and locked. Contact Admin for any permitted correction.', 'info');
+      return;
+    }
+    setSaving(true);
     try {
+      const criteriaScores: Record<string, { score: number; max: number; remarks?: string }> = {};
+      for (const c of criteriaList) {
+        criteriaScores[c.key] = {
+          score: Math.min(c.max, Math.max(0, Number(criteriaMarks[c.key] ?? 0))),
+          max: c.max,
+          remarks: criteriaRemarks[c.key] || '',
+        };
+      }
+      const quarter = Math.round(totalScore / 4);
       const res = await authFetch('/api/evaluations', {
         method: 'POST',
         body: JSON.stringify({
           applicationId: activeApp.id,
-          innovationScore,
-          marketScore,
-          teamScore,
-          feasibilityScore,
+          innovationScore: quarter,
+          marketScore: quarter,
+          teamScore: quarter,
+          feasibilityScore: Math.max(0, totalScore - quarter * 3),
+          totalScore,
+          maxScore,
+          criteriaScores,
+          strengths: scoreForm.strengths,
+          concerns: scoreForm.concerns,
+          conditions: scoreForm.conditions,
+          comments: scoreForm.comments,
           recommendation: scoreForm.recommendation,
-          comments: `Official Total: ${totalScore}/100 | ${breakdownText}${scoreForm.strengths ? ` | Strengths: ${scoreForm.strengths}` : ''}${scoreForm.concerns ? ` | Concerns: ${scoreForm.concerns}` : ''}${scoreForm.conditions ? ` | Conditions: ${scoreForm.conditions}` : ''}${scoreForm.comments ? ` | Notes: ${scoreForm.comments}` : ''}`,
+          status: submitMode,
         }),
       });
       const json = await res.json();
       if (!res.ok) {
-        notify(json.error || 'Could not submit score.', 'error');
+        notify(json.error || 'Could not save evaluation.', 'error');
         return;
       }
-      notify(`Official Evaluation Committee Report saved (${totalScore}/100).`, 'success');
+      notify(
+        submitMode === 'submitted'
+          ? `Final evaluation submitted & locked (${totalScore}/${maxScore}). Admin notified.`
+          : `Evaluation draft saved (${totalScore}/${maxScore}).`,
+        'success',
+      );
       await loadData();
+      setActiveApp((prev: any) =>
+        prev
+          ? {
+              ...prev,
+              evaluations: [json.evaluation],
+            }
+          : null,
+      );
     } catch {
-      notify('Network error recording evaluation.', 'error');
+      notify('Network error saving evaluation.', 'error');
+    } finally {
+      setSaving(false);
     }
   };
 
   const printCommitteeReport = () => {
     if (!activeApp) return;
     const recLabels: Record<string, string> = {
-      approved: 'Admission to incubation (approved)',
-      approved_conditions: 'Admission to incubation with conditions',
-      deferred: 'Deferred pending submission of further documents',
-      info_required: 'Deferred pending submission of further documents',
-      rejected: 'Not recommended',
+      approved: 'Recommended for Incubation',
+      approved_conditions: 'Recommended with Conditions',
+      deferred: 'Deferred for Further Review',
+      info_required: 'More Information Needed',
+      rejected: 'Not Recommended',
     };
-    const [mDate, mTime] = (verifyForm.meetingScheduledAt || '').split(' ');
     const html = buildEvaluationReportHtml({
       applicationCode: activeApp.applicationCode,
       startupName: activeApp.step1Details?.startupName || 'Untitled Startup',
       representedBy: activeApp.applicantName || '',
       email: activeApp.applicantEmail || '',
       sector: activeApp.step1Details?.domain || '',
-      dpiitStatus: activeApp.step1Details?.dpiitStatus || 'Yes / No / Applied',
+      dpiitStatus: activeApp.step1Details?.dpiitStatus || 'Applied',
       incorporationDate: activeApp.step1Details?.incorporationDate || '',
-      meetingDate: mDate || new Date().toLocaleDateString(),
-      meetingTime: mTime || '11:00 AM',
+      meetingDate: new Date().toLocaleDateString(),
+      meetingTime: '11:00 AM',
       venue: 'Agni Incubation Foundation',
       background: activeApp.step1Details?.description || '',
-      supportNotes: scoreForm.proposedSupport,
-      docsVerified: docsChecklist,
-      criteriaScores: OFFICIAL_EVAL_CRITERIA.map((c) => ({
+      supportNotes: scoreForm.conditions || 'Incubation & mentoring support',
+      docsVerified: {},
+      criteriaScores: criteriaList.map((c) => ({
         label: c.label,
         max: c.max,
         awarded: Number(criteriaMarks[c.key] ?? 0),
@@ -192,95 +215,53 @@ export function EvaluatorDashboard({ user }: EvaluatorDashboardProps) {
       concerns: scoreForm.concerns,
       recommendationLabel: recLabels[scoreForm.recommendation] || humanize(scoreForm.recommendation),
       conditions: scoreForm.conditions,
-      proposedSupport: scoreForm.proposedSupport,
-      proposedPeriod: scoreForm.proposedPeriod,
+      proposedSupport: 'Incubation mentoring & lab access',
+      proposedPeriod: '2 Years',
       committeeMembers: OFFICIAL_COMMITTEE_MEMBERS.map((m) => ({
         name: m.name,
         designation: m.designation,
         role: m.role,
       })),
     });
-    printAifDocument('Evaluation Committee Report', html, activeApp.applicationCode);
-  };
-
-  const reviewReport = async (id: number, status: 'reviewed' | 'correction_required') => {
-    try {
-      const res = await authFetch(`/api/startup-reports/${id}/review`, {
-        method: 'PATCH',
-        body: JSON.stringify({
-          status,
-          evaluatorFeedback: reportFeedback[id] || (status === 'reviewed' ? 'Progress verified.' : 'Please provide additional metrics.'),
-        }),
-      });
-      const json = await res.json();
-      if (!res.ok) {
-        notify(json.error || 'Review failed.', 'error');
-        return;
-      }
-      notify(`Report marked as ${humanize(status)}.`, 'success');
-      await loadData();
-    } catch {
-      notify('Network error reviewing report.', 'error');
-    }
-  };
-
-  const generateAgreement = async (applicationId: number) => {
-    try {
-      const res = await authFetch('/api/agreements/generate', {
-        method: 'POST',
-        body: JSON.stringify({ applicationId, status: 'pending_signature' }),
-      });
-      const json = await res.json();
-      if (!res.ok) {
-        notify(json.error || 'Could not generate agreement.', 'error');
-        return;
-      }
-      notify('Agreement generated and sent for founder signature.', 'success');
-      await loadData();
-    } catch {
-      notify('Network error generating agreement.', 'error');
-    }
+    printAifDocument('Evaluator Assessment Report', html, activeApp.applicationCode);
   };
 
   return (
     <div className="space-y-6">
-      <div className="rounded-2xl bg-gradient-to-r from-navy-950 via-navy-900 to-royal-700 text-white p-6 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+      {/* Banner */}
+      <div className="rounded-2xl bg-gradient-to-r from-[#1E5086] via-[#164473] to-[#0F355C] text-white p-6 border-b-4 border-[#FFCC00] flex flex-col sm:flex-row sm:items-center justify-between gap-4">
         <div>
-          <p className="text-xs font-semibold text-gold-400 inline-flex items-center gap-1.5">
-            <ClipboardCheck className="w-4 h-4" /> Evaluator / Review Committee Portal
+          <p className="text-xs font-bold text-[#FFCC00] inline-flex items-center gap-1.5">
+            <ClipboardCheck className="w-4 h-4" /> Evaluator Dashboard
           </p>
-          <h1 className="mt-1 font-display text-2xl font-bold">{user.fullName}</h1>
-          <p className="text-xs text-slate-200 mt-1">
-            Scoped strictly to startup applications, agreements, and progress reports assigned to you.
+          <h1 className="mt-1 text-2xl font-bold">{user.fullName}</h1>
+          <p className="text-xs text-white/85 mt-1">
+            Review only your assigned Incubator applications, score criteria, and submit recommendations to Admin.
           </p>
         </div>
-        <div className="flex gap-4 text-center">
+        <div className="flex gap-3 text-center">
           <div className="px-4 py-2 rounded-xl bg-white/10">
-            <p className="font-display text-xl font-bold tabular-nums">{apps.length}</p>
-            <p className="text-[10px] text-slate-300">Assigned Apps</p>
+            <p className="text-xl font-bold tabular-nums">{apps.length}</p>
+            <p className="text-[10px] text-white/80">Assigned Apps</p>
           </div>
           <div className="px-4 py-2 rounded-xl bg-white/10">
-            <p className="font-display text-xl font-bold tabular-nums">{reports.length}</p>
-            <p className="text-[10px] text-slate-300">Reports</p>
-          </div>
-          <div className="px-4 py-2 rounded-xl bg-white/10">
-            <p className="font-display text-xl font-bold tabular-nums">{agreements.length}</p>
-            <p className="text-[10px] text-slate-300">Agreements</p>
+            <p className="text-xl font-bold tabular-nums">{meetings.length}</p>
+            <p className="text-[10px] text-white/80">Meetings</p>
           </div>
         </div>
       </div>
 
-      <div className="flex items-center gap-1 p-1 bg-surface border border-hairline rounded-xl w-fit">
+      <div className="flex flex-wrap items-center gap-1 p-1 bg-white border border-hairline rounded-xl w-fit">
         {[
           { key: 'applications', label: 'Assigned Applications' },
-          { key: 'reports', label: 'Startup Progress Reports' },
-          { key: 'agreements', label: 'Agreements' },
+          { key: 'meetings', label: 'Scheduled Meetings' },
+          { key: 'reports', label: 'Startup Reports' },
         ].map((t) => (
           <button
             key={t.key}
             onClick={() => setTab(t.key as typeof tab)}
-            className={`px-3.5 py-1.5 text-xs font-semibold rounded-lg cursor-pointer ${
-              tab === t.key ? 'bg-navy-900 text-white' : 'text-ink-secondary hover:text-navy-900'
+            className={`px-3.5 py-1.5 text-xs font-bold rounded-lg cursor-pointer ${
+              tab === t.key ? 'bg-[#1E5086] text-white' : 'text-ink-secondary hover:text-[#1E5086]'
             }`}
           >
             {t.label}
@@ -289,55 +270,55 @@ export function EvaluatorDashboard({ user }: EvaluatorDashboardProps) {
       </div>
 
       {loading ? (
-        <div className="h-40 bg-surface border border-hairline rounded-2xl animate-pulse" />
+        <div className="h-40 bg-white border border-hairline rounded-2xl animate-pulse" />
       ) : tab === 'applications' ? (
         <div className="grid lg:grid-cols-12 gap-6">
-          <div className={`${activeApp ? 'lg:col-span-6' : 'lg:col-span-12'} bg-surface border border-hairline rounded-2xl overflow-hidden`}>
+          <div className={`${activeApp ? 'lg:col-span-5' : 'lg:col-span-12'} bg-white border border-hairline rounded-2xl overflow-hidden`}>
             <table className="w-full text-sm text-left">
               <thead className="bg-surface-muted text-xs text-ink-secondary">
                 <tr>
-                  <th className="px-4 py-2.5">Code / Startup</th>
-                  <th className="px-4 py-2.5">PAN / Docs</th>
-                  <th className="px-4 py-2.5">Stage</th>
-                  <th className="px-4 py-2.5 text-right">Actions</th>
+                  <th className="px-4 py-2.5">Application</th>
+                  <th className="px-4 py-2.5">Status</th>
+                  <th className="px-4 py-2.5 text-right">Action</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-hairline">
-                {apps.map((app) => (
-                  <tr key={app.id}>
-                    <td className="px-4 py-3">
-                      <p className="font-mono text-xs text-royal-600">{app.applicationCode}</p>
-                      <p className="font-semibold text-navy-900">{app.step1Details?.startupName || 'Untitled'}</p>
-                      <p className="text-xs text-ink-muted">{app.applicantName}</p>
-                    </td>
-                    <td className="px-4 py-3 text-xs space-y-0.5">
-                      <p className="font-mono text-ink-secondary">{app.panNumberMasked || 'No PAN'}</p>
-                      <p className={statusColorClass(app.panVerifiedStatus)}>PAN: {humanize(app.panVerifiedStatus)}</p>
-                      <p className={statusColorClass(app.docVerifiedStatus)}>Docs: {humanize(app.docVerifiedStatus)}</p>
-                    </td>
-                    <td className={`px-4 py-3 text-xs font-semibold ${statusColorClass(app.status)}`}>
-                      {APP_STATUS_LABELS[app.status] || humanize(app.status)}
-                    </td>
-                    <td className="px-4 py-3 text-right space-x-2 whitespace-nowrap">
-                      <button
-                        onClick={() => openApp(app)}
-                        className="px-3 py-1.5 text-xs font-semibold bg-royal-600 text-white rounded-lg cursor-pointer"
-                      >
-                        Review
-                      </button>
-                      <button
-                        onClick={() => generateAgreement(app.id)}
-                        className="px-2.5 py-1.5 text-xs font-semibold border border-hairline rounded-lg text-navy-900 hover:bg-surface-muted cursor-pointer"
-                      >
-                        Agreement
-                      </button>
-                    </td>
-                  </tr>
-                ))}
+                {apps.map((app) => {
+                  const mine = (app.evaluations || []).find((e: any) => e.evaluatorUserId === user.id);
+                  return (
+                    <tr key={app.id} className={activeApp?.id === app.id ? 'bg-[#EFF5FB]' : ''}>
+                      <td className="px-4 py-3">
+                        <p className="font-mono text-xs text-[#1E5086]">{app.applicationCode}</p>
+                        <p className="font-bold text-navy-900">{app.step1Details?.startupName || 'Untitled Venture'}</p>
+                        <p className="text-xs text-ink-muted">{app.applicantName}</p>
+                      </td>
+                      <td className="px-4 py-3 text-xs space-y-0.5">
+                        <p className={`font-bold ${statusColorClass(app.status)}`}>
+                          {APP_STATUS_LABELS[app.status] || humanize(app.status)}
+                        </p>
+                        {mine ? (
+                          <p className="text-[11px] text-emerald-700 font-semibold">
+                            {mine.isLocked ? 'Submitted & Locked' : 'Draft Saved'} ({mine.totalScore}/{mine.maxScore || maxScore})
+                          </p>
+                        ) : (
+                          <p className="text-[11px] text-amber-700">Pending Score</p>
+                        )}
+                      </td>
+                      <td className="px-4 py-3 text-right">
+                        <button
+                          onClick={() => openApp(app)}
+                          className="px-3 py-1.5 text-xs font-bold bg-[#1E5086] text-white rounded-lg cursor-pointer"
+                        >
+                          {mine?.isLocked ? 'View' : 'Evaluate'}
+                        </button>
+                      </td>
+                    </tr>
+                  );
+                })}
                 {apps.length === 0 && (
                   <tr>
-                    <td colSpan={4} className="px-4 py-12 text-center text-ink-muted text-sm">
-                      No applications are currently assigned to you.
+                    <td colSpan={3} className="px-4 py-12 text-center text-ink-muted text-sm">
+                      No applications are currently assigned to you by Admin.
                     </td>
                   </tr>
                 )}
@@ -346,246 +327,215 @@ export function EvaluatorDashboard({ user }: EvaluatorDashboardProps) {
           </div>
 
           {activeApp && (
-            <div className="lg:col-span-6 space-y-5">
-              <form onSubmit={saveVerification} className="bg-surface border border-hairline rounded-2xl p-5 space-y-3">
-                <div className="flex items-center justify-between">
-                  <h3 className="text-sm font-bold text-navy-900 inline-flex items-center gap-1.5">
-                    <ShieldCheck className="w-4 h-4 text-royal-600" /> Verify &amp; Schedule ({activeApp.applicationCode})
-                  </h3>
-                  <button type="button" onClick={() => setActiveApp(null)} className="text-xs text-ink-muted hover:text-navy-900">Close</button>
-                </div>
-                <div className="grid grid-cols-2 gap-3">
-                  <label className="text-xs font-semibold text-navy-900">
-                    PAN Status
-                    <select value={verifyForm.panVerifiedStatus} onChange={(e) => setVerifyForm({ ...verifyForm, panVerifiedStatus: e.target.value })} className="mt-1 w-full px-3 py-2 text-xs font-normal border border-hairline rounded-lg bg-surface">
-                      <option value="pending">Pending</option>
-                      <option value="verified">Verified</option>
-                      <option value="correction_required">Correction Required</option>
-                    </select>
-                  </label>
-                  <label className="text-xs font-semibold text-navy-900">
-                    Document Status
-                    <select value={verifyForm.docVerifiedStatus} onChange={(e) => setVerifyForm({ ...verifyForm, docVerifiedStatus: e.target.value })} className="mt-1 w-full px-3 py-2 text-xs font-normal border border-hairline rounded-lg bg-surface">
-                      <option value="pending">Pending</option>
-                      <option value="verified">Verified</option>
-                      <option value="correction_required">Correction Required</option>
-                    </select>
-                  </label>
-                </div>
-                <label className="block text-xs font-semibold text-navy-900">
-                  <span className="inline-flex items-center gap-1"><Calendar className="w-3.5 h-3.5" /> Meeting / Interview Schedule</span>
-                  <input value={verifyForm.meetingScheduledAt} onChange={(e) => setVerifyForm({ ...verifyForm, meetingScheduledAt: e.target.value })} placeholder="e.g. 2027-01-15 11:00 AM (Conference Room A)" className="mt-1 w-full px-3 py-2 text-xs font-normal border border-hairline rounded-lg" />
-                </label>
-                <textarea rows={2} placeholder="Correction request / message to applicant" value={verifyForm.correctionRequest} onChange={(e) => setVerifyForm({ ...verifyForm, correctionRequest: e.target.value })} className="w-full px-3 py-2 text-xs border border-hairline rounded-lg" />
-                <button type="submit" className="px-4 py-2 text-xs font-semibold text-white bg-navy-900 rounded-lg cursor-pointer">
-                  Save Verification &amp; Notify
-                </button>
-              </form>
-
-              <form onSubmit={submitEvaluation} className="bg-surface border border-hairline rounded-2xl p-5 space-y-4">
+            <div className="lg:col-span-7 space-y-5">
+              {/* Applicant Summary Card */}
+              <div className="bg-white border border-hairline rounded-2xl p-5 space-y-3">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div>
-                    <h3 className="text-sm font-bold text-navy-900">Official Evaluation Committee Report (100 Marks)</h3>
-                    <p className="text-[11px] text-ink-muted">Board: {OFFICIAL_COMMITTEE_MEMBERS.map((m) => m.name).join(' · ')}</p>
+                    <p className="font-mono text-xs text-[#1E5086]">{activeApp.applicationCode}</p>
+                    <h2 className="text-lg font-bold text-navy-900">
+                      {activeApp.step1Details?.startupName || 'Untitled Venture'}
+                    </h2>
+                    <p className="text-xs text-ink-secondary">
+                      {activeApp.applicantName} · {activeApp.step1Details?.domain || 'Sector'} · PAN: {activeApp.panNumberMasked || 'Not Provided'}
+                    </p>
                   </div>
                   <div className="flex flex-wrap gap-1.5">
                     <button
                       type="button"
                       onClick={() => printApplicationAnnexure1(activeApp)}
-                      className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold text-navy-900 border border-hairline rounded-lg hover:bg-surface-muted cursor-pointer"
+                      className="inline-flex items-center gap-1 px-2.5 py-1.5 text-[11px] font-bold text-navy-900 border border-hairline rounded-lg hover:bg-surface-muted cursor-pointer"
                     >
-                      <Printer className="w-3.5 h-3.5 text-ink-secondary" /> Annexure 1 PDF
+                      <Printer className="w-3.5 h-3.5" /> Application PDF
                     </button>
                     <button
                       type="button"
                       onClick={() => printApplicationIpWorksheet(activeApp)}
-                      className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold text-navy-900 border border-hairline rounded-lg hover:bg-surface-muted cursor-pointer"
+                      className="inline-flex items-center gap-1 px-2.5 py-1.5 text-[11px] font-bold text-navy-900 border border-hairline rounded-lg hover:bg-surface-muted cursor-pointer"
                     >
-                      <Printer className="w-3.5 h-3.5 text-ink-secondary" /> IP Worksheet PDF
+                      <Printer className="w-3.5 h-3.5" /> IP Worksheet
                     </button>
+                  </div>
+                </div>
+                {activeApp.step1Details?.description && (
+                  <p className="text-xs text-ink-secondary leading-relaxed pt-2 border-t border-hairline">
+                    {activeApp.step1Details.description}
+                  </p>
+                )}
+              </div>
+
+              {/* Scoring Table */}
+              <div className="bg-white border border-hairline rounded-2xl p-5 space-y-4">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <h3 className="text-sm font-bold text-[#1E5086]">
+                      Evaluation Scoring Table ({totalScore} / {maxScore})
+                    </h3>
+                    <p className="text-[11px] text-ink-muted">
+                      Evaluators submit marks, comments &amp; recommendations only. Final approval belongs to Admin.
+                    </p>
+                  </div>
+                  {isLocked && (
+                    <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-emerald-50 border border-emerald-200 text-xs font-bold text-emerald-700">
+                      <Lock className="w-3.5 h-3.5" /> Submitted &amp; Locked
+                    </span>
+                  )}
+                </div>
+
+                <div className="space-y-2">
+                  {criteriaList.map((c, idx) => (
+                    <div key={c.key} className="grid grid-cols-12 items-center gap-2 text-xs">
+                      <span className="col-span-5 text-navy-900 font-medium">{idx + 1}. {c.label}</span>
+                      <input
+                        type="number"
+                        min={0}
+                        max={c.max}
+                        disabled={isLocked}
+                        value={criteriaMarks[c.key] ?? 0}
+                        onChange={(e) =>
+                          setCriteriaMarks((prev) => ({
+                            ...prev,
+                            [c.key]: Math.min(c.max, Math.max(0, Number(e.target.value) || 0)),
+                          }))
+                        }
+                        className="col-span-2 px-2 py-1.5 font-mono text-center border border-hairline rounded-lg disabled:bg-surface-muted"
+                      />
+                      <span className="col-span-1 font-mono text-ink-muted">/{c.max}</span>
+                      <input
+                        disabled={isLocked}
+                        placeholder="Remarks"
+                        value={criteriaRemarks[c.key] ?? ''}
+                        onChange={(e) =>
+                          setCriteriaRemarks((prev) => ({ ...prev, [c.key]: e.target.value }))
+                        }
+                        className="col-span-4 px-2.5 py-1.5 border border-hairline rounded-lg disabled:bg-surface-muted"
+                      />
+                    </div>
+                  ))}
+                </div>
+
+                <div className="grid sm:grid-cols-2 gap-3 pt-2 border-t border-hairline">
+                  <textarea
+                    rows={2}
+                    disabled={isLocked}
+                    placeholder="Strengths observed..."
+                    value={scoreForm.strengths}
+                    onChange={(e) => setScoreForm({ ...scoreForm, strengths: e.target.value })}
+                    className="px-3 py-2 text-xs border border-hairline rounded-lg disabled:bg-surface-muted"
+                  />
+                  <textarea
+                    rows={2}
+                    disabled={isLocked}
+                    placeholder="Concerns / gaps to address..."
+                    value={scoreForm.concerns}
+                    onChange={(e) => setScoreForm({ ...scoreForm, concerns: e.target.value })}
+                    className="px-3 py-2 text-xs border border-hairline rounded-lg disabled:bg-surface-muted"
+                  />
+                </div>
+                <textarea
+                  rows={2}
+                  disabled={isLocked}
+                  placeholder="Overall evaluator comments..."
+                  value={scoreForm.comments}
+                  onChange={(e) => setScoreForm({ ...scoreForm, comments: e.target.value })}
+                  className="w-full px-3 py-2 text-xs border border-hairline rounded-lg disabled:bg-surface-muted"
+                />
+                <div className="grid sm:grid-cols-2 gap-3">
+                  <select
+                    disabled={isLocked}
+                    value={scoreForm.recommendation}
+                    onChange={(e) => setScoreForm({ ...scoreForm, recommendation: e.target.value })}
+                    className="px-3 py-2 text-xs border border-hairline rounded-lg bg-white disabled:bg-surface-muted"
+                  >
+                    <option value="approved">Recommend Approval</option>
+                    <option value="approved_conditions">Recommend with Conditions</option>
+                    <option value="deferred">Defer / Needs Clarification</option>
+                    <option value="rejected">Not Recommended</option>
+                  </select>
+                  <input
+                    disabled={isLocked}
+                    placeholder="Conditions / suggestions (optional)"
+                    value={scoreForm.conditions}
+                    onChange={(e) => setScoreForm({ ...scoreForm, conditions: e.target.value })}
+                    className="px-3 py-2 text-xs border border-hairline rounded-lg disabled:bg-surface-muted"
+                  />
+                </div>
+
+                <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-hairline">
+                  <div className="flex items-center gap-2">
+                    <span className="text-sm font-bold text-[#1E5086]">Total: {totalScore} / {maxScore}</span>
                     <button
                       type="button"
                       onClick={printCommitteeReport}
-                      className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-navy-900 border border-hairline rounded-lg hover:bg-surface-muted cursor-pointer"
+                      className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold text-navy-900 border border-hairline rounded-lg hover:bg-surface-muted cursor-pointer"
                     >
-                      <Printer className="w-3.5 h-3.5 text-royal-600" /> Print Official Report PDF
+                      <Printer className="w-3.5 h-3.5" /> Print Score Sheet
                     </button>
                   </div>
+                  {!isLocked && (
+                    <div className="flex flex-wrap gap-2">
+                      <button
+                        type="button"
+                        disabled={saving}
+                        onClick={() => saveEvaluation('draft')}
+                        className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-bold text-[#1E5086] border border-[#1E5086] rounded-lg hover:bg-[#EFF5FB] cursor-pointer"
+                      >
+                        <Save className="w-3.5 h-3.5" /> Save Draft
+                      </button>
+                      <button
+                        type="button"
+                        disabled={saving}
+                        onClick={() => saveEvaluation('submitted')}
+                        className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-bold text-navy-950 bg-[#FFCC00] hover:bg-gold-500 rounded-lg cursor-pointer"
+                      >
+                        <Send className="w-3.5 h-3.5" /> Submit Final Evaluation
+                      </button>
+                    </div>
+                  )}
                 </div>
-
-                {/* 6. Documents Verified Checklist */}
-                <div className="p-3 bg-canvas border border-hairline rounded-xl space-y-2">
-                  <p className="text-xs font-bold text-navy-900">6. Documents Verified (Yes / No / NA)</p>
-                  <div className="space-y-1.5 max-h-52 overflow-y-auto pr-1">
-                    {OFFICIAL_EVAL_DOCUMENTS.map((doc) => (
-                      <div key={doc} className="flex items-center gap-2 text-[11px]">
-                        <span className="flex-1 text-ink-secondary truncate">{doc}</span>
-                        <select
-                          value={docsChecklist[doc]?.status || 'NA'}
-                          onChange={(e) =>
-                            setDocsChecklist((prev) => ({
-                              ...prev,
-                              [doc]: { status: e.target.value, remarks: prev[doc]?.remarks || '' },
-                            }))
-                          }
-                          className="px-2 py-1 border border-hairline rounded bg-surface"
-                        >
-                          <option value="Yes">Yes</option>
-                          <option value="No">No</option>
-                          <option value="NA">NA</option>
-                        </select>
-                      </div>
-                    ))}
-                  </div>
-                </div>
-
-                {/* 7. Official 8-Criterion 100-Mark Rubric */}
-                <div className="space-y-2">
-                  <p className="text-xs font-bold text-navy-900">7. Official 8-Criterion Scoring Rubric</p>
-                  <div className="space-y-1.5">
-                    {OFFICIAL_EVAL_CRITERIA.map((c, idx) => (
-                      <div key={c.key} className="grid grid-cols-12 items-center gap-2 text-[11px]">
-                        <span className="col-span-6 text-ink-secondary">{idx + 1}. {c.label}</span>
-                        <input
-                          type="number"
-                          min={0}
-                          max={c.max}
-                          value={criteriaMarks[c.key] ?? 0}
-                          onChange={(e) =>
-                            setCriteriaMarks((prev) => ({
-                              ...prev,
-                              [c.key]: Math.min(c.max, Math.max(0, Number(e.target.value))),
-                            }))
-                          }
-                          className="col-span-2 px-2 py-1 font-mono text-center border border-hairline rounded"
-                        />
-                        <span className="col-span-1 text-ink-muted font-mono">/{c.max}</span>
-                        <input
-                          placeholder="Remarks"
-                          value={criteriaRemarks[c.key] ?? ''}
-                          onChange={(e) =>
-                            setCriteriaRemarks((prev) => ({ ...prev, [c.key]: e.target.value }))
-                          }
-                          className="col-span-3 px-2 py-1 border border-hairline rounded"
-                        />
-                      </div>
-                    ))}
-                  </div>
-                </div>
-
-                {/* 8 & 9 Observations & Recommendation */}
-                <div className="grid sm:grid-cols-2 gap-2.5">
-                  <textarea rows={2} placeholder="8(a). Strengths observed..." value={scoreForm.strengths} onChange={(e) => setScoreForm({ ...scoreForm, strengths: e.target.value })} className="px-3 py-2 text-xs border border-hairline rounded-lg" />
-                  <textarea rows={2} placeholder="8(b). Concerns / Points to be addressed..." value={scoreForm.concerns} onChange={(e) => setScoreForm({ ...scoreForm, concerns: e.target.value })} className="px-3 py-2 text-xs border border-hairline rounded-lg" />
-                </div>
-                <select value={scoreForm.recommendation} onChange={(e) => setScoreForm({ ...scoreForm, recommendation: e.target.value })} className="w-full px-3 py-2 text-xs border border-hairline rounded-lg bg-surface">
-                  <option value="approved">Admission to incubation (approved)</option>
-                  <option value="approved_conditions">Admission to incubation with conditions</option>
-                  <option value="deferred">Deferred pending submission of further documents</option>
-                  <option value="rejected">Not recommended</option>
-                </select>
-                <div className="grid sm:grid-cols-2 gap-2.5">
-                  <input placeholder="Conditions (if any)" value={scoreForm.conditions} onChange={(e) => setScoreForm({ ...scoreForm, conditions: e.target.value })} className="px-3 py-2 text-xs border border-hairline rounded-lg" />
-                  <input placeholder="Proposed incubation period" value={scoreForm.proposedPeriod} onChange={(e) => setScoreForm({ ...scoreForm, proposedPeriod: e.target.value })} className="px-3 py-2 text-xs border border-hairline rounded-lg" />
-                </div>
-                <button type="submit" className="px-4 py-2 text-xs font-semibold text-navy-950 bg-gold-400 hover:bg-gold-500 rounded-lg cursor-pointer">
-                  Submit Official Committee Report ({totalScore}/100)
-                </button>
-              </form>
+              </div>
             </div>
           )}
         </div>
-      ) : tab === 'reports' ? (
-        <div className="space-y-4">
-          {reports.map((r) => (
-            <div key={r.id} className="bg-surface border border-hairline rounded-2xl p-5 space-y-3">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div>
-                  <p className="text-sm font-bold text-navy-900">{r.startupName} — {r.period}</p>
-                  <p className="text-xs text-ink-muted">{humanize(r.reportType || 'monthly')} · Submitted {formatDate(r.createdAt)}</p>
-                </div>
-                <span className={`text-xs font-semibold ${statusColorClass(r.status)}`}>{humanize(r.status)}</span>
+      ) : tab === 'meetings' ? (
+        <div className="bg-white border border-hairline rounded-2xl p-6 space-y-3">
+          <h2 className="text-sm font-bold text-[#1E5086] inline-flex items-center gap-2">
+            <Calendar className="w-4 h-4 text-[#FFCC00]" /> Assigned Evaluation Meetings
+          </h2>
+          {meetings.map((m) => (
+            <div key={m.id} className="p-4 rounded-xl bg-[#F6F9FC] border border-hairline flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">
+              <div>
+                <p className="font-bold text-navy-900 text-sm">{m.title}</p>
+                <p className="text-ink-secondary">{m.agenda}</p>
+                <p className="font-mono text-[#1E5086] mt-0.5">{m.scheduledAt} · {m.venue || 'Online'}</p>
               </div>
-              <p className="text-xs text-ink-secondary">{r.activitySummary}</p>
-              {r.achievements && <p className="text-xs text-emerald-800"><strong>Achievements:</strong> {r.achievements}</p>}
-              {r.challenges && <p className="text-xs text-ink-muted"><strong>Challenges:</strong> {r.challenges}</p>}
-              <div className="flex flex-col sm:flex-row gap-2 pt-2 border-t border-hairline">
-                <input
-                  placeholder="Enter evaluator feedback or correction notes..."
-                  value={reportFeedback[r.id] ?? r.evaluatorFeedback ?? ''}
-                  onChange={(e) => setReportFeedback((prev) => ({ ...prev, [r.id]: e.target.value }))}
-                  className="flex-1 px-3 py-1.5 text-xs border border-hairline rounded-lg"
-                />
-                <button
-                  type="button"
-                  onClick={() => reviewReport(r.id, 'reviewed')}
-                  className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-semibold bg-emerald-600 text-white rounded-lg cursor-pointer"
-                >
-                  <CheckCircle2 className="w-3.5 h-3.5" /> Approve
-                </button>
-                <button
-                  type="button"
-                  onClick={() => reviewReport(r.id, 'correction_required')}
-                  className="px-3 py-1.5 text-xs font-semibold bg-amber-100 text-amber-900 rounded-lg cursor-pointer"
-                >
-                  Request Correction
-                </button>
-              </div>
+              <span className={`font-bold ${statusColorClass(m.status)}`}>{humanize(m.status)}</span>
             </div>
           ))}
-          {reports.length === 0 && (
-            <div className="bg-surface border border-hairline rounded-2xl p-10 text-center text-sm text-ink-muted">
-              No progress reports for your assigned startups yet.
-            </div>
+          {meetings.length === 0 && (
+            <p className="text-xs text-ink-muted py-8 text-center">No evaluation meetings scheduled for you yet.</p>
           )}
         </div>
       ) : (
-        <div className="bg-surface border border-hairline rounded-2xl overflow-hidden">
-          <table className="w-full text-sm text-left">
-            <thead className="bg-surface-muted text-xs text-ink-secondary">
-              <tr>
-                <th className="px-4 py-2.5">Code</th>
-                <th className="px-4 py-2.5">Agreement</th>
-                <th className="px-4 py-2.5">Status</th>
-                <th className="px-4 py-2.5 text-right">Action</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-hairline">
-              {agreements.map((ag) => (
-                <tr key={ag.id}>
-                  <td className="px-4 py-3 font-mono text-xs">{ag.agreementCode}</td>
-                  <td className="px-4 py-3 text-sm font-medium text-navy-900">{ag.title}</td>
-                  <td className={`px-4 py-3 text-xs font-semibold ${statusColorClass(ag.status)}`}>{humanize(ag.status)}</td>
-                  <td className="px-4 py-3 text-right">
-                    <button
-                      onClick={() => setPreviewAgreement(ag)}
-                      className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-semibold bg-navy-900 text-white rounded-lg cursor-pointer"
-                    >
-                      <FileText className="w-3.5 h-3.5" /> Preview
-                    </button>
-                  </td>
-                </tr>
-              ))}
-              {agreements.length === 0 && (
-                <tr>
-                  <td colSpan={4} className="px-4 py-10 text-center text-ink-muted text-sm">
-                    No agreements assigned to you yet.
-                  </td>
-                </tr>
-              )}
-            </tbody>
-          </table>
+        <div className="space-y-4">
+          {reports.map((r) => (
+            <div key={r.id} className="bg-white border border-hairline rounded-2xl p-5 space-y-2 text-xs">
+              <div className="flex items-center justify-between">
+                <p className="text-sm font-bold text-navy-900">{r.startupName} — {r.period}</p>
+                <span className={`font-bold inline-flex items-center gap-1 ${statusColorClass(r.status)}`}>
+                  <CheckCircle2 className="w-3.5 h-3.5" /> {humanize(r.status)}
+                </span>
+              </div>
+              <p className="text-ink-secondary">{r.activitySummary}</p>
+              <p className="text-[11px] text-ink-muted">Submitted {formatDate(r.createdAt)}</p>
+            </div>
+          ))}
+          {reports.length === 0 && (
+            <div className="bg-white border border-hairline rounded-2xl p-10 text-center text-xs text-ink-muted">
+              No progress reports for your assigned applications yet.
+            </div>
+          )}
         </div>
-      )}
-
-      {previewAgreement && (
-        <AgreementModal
-          agreement={previewAgreement}
-          signerDefaultName={user.fullName}
-          signerDefaultEmail={user.email}
-          canSign={false}
-          onClose={() => setPreviewAgreement(null)}
-        />
       )}
     </div>
   );
